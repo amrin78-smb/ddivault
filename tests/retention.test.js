@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { getSettingInt, applyFloor } = require('../collector/settings');
-const { POLICIES, dnsPruneSql, pruneByAge } = require('../collector/retention');
+const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords } = require('../collector/retention');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -250,4 +250,102 @@ test('prune: a DELETE reporting rowCount 0 terminates the loop even with large c
   const r = await pruneByAge(db, EVENTS, 90, { batchSize: 1e9, maxPerTick: 1e12, isShuttingDown: () => false });
   assert.strictEqual(deletesOf(db, 'dhcp_events').length, 1, 'one empty batch, then stop');
   assert.deepStrictEqual(r, { deleted: 0, batches: 1, stopped: false });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// dns_records mirror prune with the per-zone cap
+// ════════════════════════════════════════════════════════════════════════════
+
+/** A db whose zone-count query returns `zones`; DELETEs report `counts` in order (then 0). */
+function dnsDb(zones, counts = []) {
+  const db = fakeDb();
+  const base = db.query;
+  let i = 0;
+  db.query = (sql, params) => {
+    if (sql.includes('GROUP BY z.id')) { base.call(db, sql, params); return Promise.resolve({ rows: zones }); }
+    if (sql.startsWith('DELETE FROM dns_records')) { base.call(db, sql, params); return Promise.resolve({ rowCount: counts[i++] || 0 }); }
+    return base.call(db, sql, params);
+  };
+  return db;
+}
+const DNS_OPTS = { batchSize: 100, maxPerTick: 10000, isShuttingDown: () => false };
+const deletesOfDns = db => db.queries.filter(q => q.sql.startsWith('DELETE FROM dns_records'));
+
+test('dns prune: refuses a zone where the delete would exceed the cap, and logs it', async () => {
+  const db = dnsDb([{ zone_id: 7, candidates: '99', total: '100' }, { zone_id: 8, candidates: '95', total: '100' }], [95]);
+  const origLog = console.log; const logs = [];
+  console.log = (...a) => logs.push(a.join(' '));
+  let r;
+  try { r = await pruneDnsRecords(db, 7, DNS_OPTS); } finally { console.log = origLog; }
+  assert.strictEqual(r.zonesSkipped, 1, 'the 99% zone is skipped');
+  assert.strictEqual(r.deleted, 95, 'the 95% zone passes the 0.98 default cap');
+  assert.deepStrictEqual(deletesOfDns(db).map(q => q.params[2]), [8], 'only zone 8 is deleted from');
+  assert.ok(logs.some(l => l.includes('[Retention] skipped dns zone 7')), 'the skip is logged');
+});
+
+test('dns prune: the cap comes from opts.maxZoneFraction', async () => {
+  const db = dnsDb([{ zone_id: 1, candidates: '95', total: '100' }]);
+  const r = await pruneDnsRecords(db, 7, { ...DNS_OPTS, maxZoneFraction: 0.9 });
+  assert.strictEqual(r.zonesSkipped, 1);
+  assert.strictEqual(deletesOfDns(db).length, 0);
+});
+
+test('dns prune: a zone with a stale or missing collection stamp is left alone', async () => {
+  // The eligibility lives in SQL: stale/NULL stamps never reach the count query's rows.
+  const db = dnsDb([]);
+  const r = await pruneDnsRecords(db, 7, DNS_OPTS);
+  assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0 });
+  assert.strictEqual(deletesOfDns(db).length, 0);
+  const counts = db.queries.find(q => q.sql.includes('GROUP BY z.id')).sql;
+  assert.match(counts, /records_collected_at > NOW\(\) - make_interval\(hours => 24\)/);
+});
+
+test('dns prune: an ineligible zone type is never touched', async () => {
+  const db = dnsDb([]);
+  await pruneDnsRecords(db, 7, DNS_OPTS);
+  const counts = db.queries.find(q => q.sql.includes('GROUP BY z.id')).sql;
+  assert.match(counts, /z\.zone_type = 'Primary'/);
+  assert.match(counts, /z\.is_reverse = FALSE/);
+  assert.match(counts, /z\.is_auto_created = FALSE/);
+  assert.match(dnsPruneSql(true), /z\.zone_type = 'Primary'/);
+  assert.doesNotMatch(counts + dnsPruneSql(true), /zone_name|MAX\(\s*last_seen/i);
+});
+
+test('dns prune: 0 grace means keep forever, no query issued', async () => {
+  for (const g of [0, -1]) {
+    const db = dnsDb([{ zone_id: 1, candidates: '5', total: '100' }]);
+    const r = await pruneDnsRecords(db, g, DNS_OPTS);
+    assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0 });
+    assert.strictEqual(db.queries.length, 0);
+  }
+});
+
+test('dns prune: respects isShuttingDown between batches', async () => {
+  const db = dnsDb([{ zone_id: 1, candidates: '50', total: '1000' }], [100, 100, 100]);
+  const r = await pruneDnsRecords(db, 7, { ...DNS_OPTS, isShuttingDown: () => deletesOfDns(db).length >= 1 });
+  assert.strictEqual(deletesOfDns(db).length, 1, 'one batch, then the shutdown flag stops the loop');
+  assert.strictEqual(r.deleted, 100);
+});
+
+test('dns prune: invalid batchSize, maxPerTick or maxZoneFraction is refused before any SQL', async () => {
+  for (const bad of [0, undefined, NaN, -1, Infinity]) {
+    for (const key of ['batchSize', 'maxPerTick']) {
+      const db = dnsDb([{ zone_id: 1, candidates: '5', total: '100' }]);
+      await assert.rejects(pruneDnsRecords(db, 7, { ...DNS_OPTS, [key]: bad }), new RegExp(key));
+      assert.strictEqual(db.queries.length, 0, `${key} ${bad}: LIMIT NULL would delete with no limit`);
+    }
+  }
+  for (const bad of [0, NaN, -0.5, Infinity]) {
+    const db = dnsDb([]);
+    await assert.rejects(pruneDnsRecords(db, 7, { ...DNS_OPTS, maxZoneFraction: bad }), /maxZoneFraction/);
+    assert.strictEqual(db.queries.length, 0);
+  }
+});
+
+test('dns prune: the zone-scoped delete keys on zone_id and the unscoped SQL is unchanged', async () => {
+  assert.match(dnsPruneSql(true), /AND z\.id = \$3/);
+  assert.doesNotMatch(dnsPruneSql(), /\$3/);
+  const db = dnsDb([{ zone_id: 42, candidates: '5', total: '100' }], [5]);
+  await pruneDnsRecords(db, 7, DNS_OPTS);
+  assert.deepStrictEqual(deletesOfDns(db)[0].params, [7, 100, 42]);
 });

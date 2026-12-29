@@ -32,7 +32,10 @@ const POLICIES = [
  * Keys on zone_id, never zone_name: one zone name exists as several dns_zones
  * rows, one per server. Only forward, non-auto-created Primary zones qualify.
  */
-function dnsPruneSql() {
+function dnsPruneSql(zoneScoped = false) {
+  // zoneScoped adds `AND z.id = $3` so the caller can delete one zone at a time
+  // (the per-zone cap decides zone by zone). The default form is unchanged.
+  const zoneClause = zoneScoped ? '\n    AND z.id = $3' : '';
   return `DELETE FROM dns_records
 WHERE id IN (
   SELECT r.id
@@ -42,7 +45,7 @@ WHERE id IN (
     AND z.is_reverse = FALSE
     AND z.is_auto_created = FALSE
     AND z.records_collected_at > NOW() - make_interval(hours => 24)
-    AND r.last_seen < z.records_collected_at - make_interval(days => $1)
+    AND r.last_seen < z.records_collected_at - make_interval(days => $1)${zoneClause}
   ORDER BY r.id
   LIMIT $2
 )`;
@@ -110,6 +113,81 @@ WHERE id IN (
 }
 
 /**
+ * Per-zone candidate and total counts for every eligible, recently collected zone.
+ * Same eligibility and age predicate as dnsPruneSql(). Param: $1 = grace days.
+ */
+const DNS_ZONE_COUNTS_SQL = `SELECT z.id AS zone_id,
+  COUNT(*) FILTER (WHERE r.last_seen < z.records_collected_at - make_interval(days => $1)) AS candidates,
+  COUNT(*) AS total
+FROM dns_zones z
+JOIN dns_records r ON r.zone_id = z.id
+WHERE z.zone_type = 'Primary'
+  AND z.is_reverse = FALSE
+  AND z.is_auto_created = FALSE
+  AND z.records_collected_at > NOW() - make_interval(hours => 24)
+GROUP BY z.id
+ORDER BY z.id`;
+
+/**
+ * Prune dead dns_records rows, zone by zone, with a safety cap.
+ *
+ * A zone where candidates / total exceeds `maxZoneFraction` is SKIPPED and logged
+ * (never thrown, never aborts the run): a delete that looks nothing like the
+ * prediction is a wrong assumption, and a log line is a better outcome than an
+ * outage. Default 0.98 - the large production zones are ~95% orphan, so a cap at
+ * or below that would refuse every zone.
+ *
+ * 0 (or negative) grace = keep forever: no query at all. Rejects on a bad
+ * batchSize/maxPerTick/maxZoneFraction before any SQL (LIMIT NULL = no limit).
+ * Otherwise a DB failure is logged and ends the run.
+ *
+ * @returns {Promise<{deleted:number, zonesSkipped:number}>}
+ */
+async function pruneDnsRecords(db, graceDays, opts) {
+  const { batchSize, maxPerTick, isShuttingDown } = opts;
+  const maxZoneFraction = opts.maxZoneFraction === undefined ? 0.98 : opts.maxZoneFraction;
+  if (!Number.isFinite(batchSize) || !(batchSize > 0)) {
+    throw new Error(`pruneDnsRecords: batchSize must be a positive finite number (got ${batchSize}); LIMIT NULL deletes with no limit`);
+  }
+  if (!Number.isFinite(maxPerTick) || !(maxPerTick > 0)) {
+    throw new Error(`pruneDnsRecords: maxPerTick must be a positive finite number (got ${maxPerTick})`);
+  }
+  if (!Number.isFinite(maxZoneFraction) || !(maxZoneFraction > 0)) {
+    throw new Error(`pruneDnsRecords: maxZoneFraction must be a positive finite number (got ${maxZoneFraction})`);
+  }
+  const result = { deleted: 0, zonesSkipped: 0 };
+  if (!(graceDays > 0)) return result; // 0 / negative / NaN = keep forever
+  const sql = dnsPruneSql(true);
+  try {
+    const zones = await db.query(DNS_ZONE_COUNTS_SQL, [graceDays]);
+    for (const z of zones.rows) {
+      if (isShuttingDown()) break;
+      if (result.deleted >= maxPerTick) break;
+      const candidates = Number(z.candidates);
+      const total = Number(z.total);
+      if (!(candidates > 0)) continue;
+      if (candidates / total > maxZoneFraction) {
+        result.zonesSkipped++;
+        log(`[Retention] skipped dns zone ${z.zone_id}: ${candidates} of ${total} records would be deleted, above the ${maxZoneFraction} cap`);
+        continue;
+      }
+      for (;;) {
+        if (isShuttingDown()) break;
+        if (result.deleted >= maxPerTick) break;
+        const r = await db.query(sql, [graceDays, batchSize, z.zone_id]);
+        const n = r.rowCount || 0;
+        result.deleted += n;
+        if (n === 0 || n < batchSize) break;
+      }
+    }
+  } catch (e) {
+    console.error('[Retention] error:', e.message);
+  }
+  if (result.deleted > 0) log(`[Retention] purged ${result.deleted} dead record(s) from dns_records`);
+  return result;
+}
+
+/**
  * Seam for the retention tick. Task 6 composes the three prune functions here;
  * until then it does nothing and reports nothing deleted.
  */
@@ -117,4 +195,4 @@ async function retentionTick(db, ctx, opts) { // eslint-disable-line no-unused-v
   return { deleted: 0 };
 }
 
-module.exports = { POLICIES, dnsPruneSql, pruneByAge, retentionTick };
+module.exports = { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, retentionTick };
