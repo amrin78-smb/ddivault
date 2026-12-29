@@ -200,17 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_dns_records_hostname ON dns_records(hostname);
 CREATE INDEX IF NOT EXISTS idx_dns_records_type     ON dns_records(record_type);
 CREATE INDEX IF NOT EXISTS idx_dns_records_zone     ON dns_records(zone_id);
 
--- ── dns_records de-dup + unique constraint ─────────────────────
--- One-time cleanup: remove duplicate rows keeping only the latest last_seen
--- per (zone_id, hostname, record_type, record_data). Safe & idempotent — once
--- the unique constraint exists no duplicates can be created, so re-running is a no-op.
-DELETE FROM dns_records
-WHERE id NOT IN (
-  SELECT DISTINCT ON (zone_id, hostname, record_type, record_data) id
-  FROM dns_records
-  ORDER BY zone_id, hostname, record_type, record_data, last_seen DESC
-);
-
+-- ── dns_records unique constraint ──────────────────────────────
 -- Add the unique constraint idempotently (Postgres has no ADD CONSTRAINT IF NOT EXISTS).
 -- The collector always writes a non-NULL record_data (String(...||'')), so NULL-vs-NULL
 -- distinctness is not a concern in practice.
@@ -219,6 +209,18 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint WHERE conname = 'dns_records_unique'
   ) THEN
+    -- One-time cleanup, run ONLY while the constraint is missing: on an install
+    -- that predates it, this is what lets ADD CONSTRAINT succeed (this file runs
+    -- under ON_ERROR_STOP + --single-transaction, so a violation aborts it all).
+    -- It dedupes on a key that INCLUDES record_data, so it never addressed
+    -- orphan accumulation and structurally cannot: a record whose data changed
+    -- is a different key and survives.
+    DELETE FROM dns_records
+    WHERE id NOT IN (
+      SELECT DISTINCT ON (zone_id, hostname, record_type, record_data) id
+      FROM dns_records
+      ORDER BY zone_id, hostname, record_type, record_data, last_seen DESC
+    );
     ALTER TABLE dns_records
       ADD CONSTRAINT dns_records_unique
       UNIQUE (zone_id, hostname, record_type, record_data);
@@ -752,6 +754,14 @@ ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS record_count_mx INTEGER DEFAULT 0
 ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS scavenging_enabled BOOLEAN;
 ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS aging_enabled BOOLEAN;
 ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS last_scavenged TIMESTAMPTZ;
+-- Proof that a zone's records were COMPLETELY enumerated. Stamped only by the
+-- record write path in collector/writers.js, and ONLY when stored == attempted.
+-- ⛔ Do NOT stamp this from dnsMonitor.js — record_count is useless for exactly
+-- that reason: two producers, one of which counts without writing.
+ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS records_collected_at TIMESTAMPTZ;
+-- Proof that the stale-record feed actually covered this zone. Without it, a
+-- zone the feed never read is indistinguishable from one with zero stale records.
+ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS stale_checked_at TIMESTAMPTZ;
 
 -- DNS role/forwarder columns on ddi_servers
 ALTER TABLE ddi_servers ADD COLUMN IF NOT EXISTS is_dns_primary BOOLEAN DEFAULT FALSE;
