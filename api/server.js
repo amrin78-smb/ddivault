@@ -4211,8 +4211,9 @@ app.delete('/api/dns/records', requireWrite, async (req, res) => {
     const serverData = await getServerWithAuth(server_id);
     if (!serverData) return res.status(404).json({ error: 'Server not found' });
 
-    const ok = await psWrite.removeDnsRecord(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
-    if (!ok) return res.status(500).json({ error: 'PowerShell delete failed — check WinRM permissions' });
+    // A record the server no longer has counts as deleted (else its row is undeletable).
+    const del = await psWrite.removeDnsRecordOutcome(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
+    if (!del.ok) return res.status(500).json({ error: 'PowerShell delete failed — check WinRM permissions' });
 
     // Remove from DB
     await db.query(
@@ -4222,7 +4223,7 @@ app.delete('/api/dns/records', requireWrite, async (req, res) => {
     ).catch(() => {});
 
     if (req.audit) req.audit({ action: 'delete', entity_type: 'dns_record', entity_name: `${hostname} ${record_type}`, server_id, old_value: { hostname, record_type, record_data, zone_name }, change_summary: `Deleted ${record_type} record ${hostname}` });
-    res.json({ success: true });
+    res.json({ success: true, already_absent: del.outcome === 'not_found' });
   } catch (err) {
     console.error('[API] dns delete record error:', err.message);
     res.status(500).json({ error: 'Internal server error' });

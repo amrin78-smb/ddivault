@@ -15,6 +15,7 @@
  */
 
 const { execFile } = require('child_process');
+const { interpretDeleteResult, DELETE_OK_MARKER, NOT_FOUND_MARKER, NOT_FOUND_PATTERN } = require('./dnsRecordDelete');
 
 // ════════════════════════════════════════════════════════════════════════════
 // PowerShell argument escaping — SECURITY CRITICAL, do not bypass
@@ -729,18 +730,25 @@ async function addDnsTxtRecord(serverIp, zoneName, hostname, text, ttl, auth) {
   return !!(await runPS(serverIp, script, auth, true) || '').includes('ok');
 }
 
-async function removeDnsRecord(serverIp, zoneName, hostname, recordType, recordData, auth) {
+async function removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, recordData, auth) {
   const z = psq(zoneName);
   const h = psq(hostname);
-  let script;
+  let body;
   if (recordType === 'A') {
-    script = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType A -RecordData '${psq(recordData)}' -Force -ErrorAction Stop; Write-Output 'ok'`;
+    body = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType A -RecordData '${psq(recordData)}' -Force -ErrorAction Stop`;
   } else if (recordType === 'CNAME') {
-    script = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType CName -Force -ErrorAction Stop; Write-Output 'ok'`;
+    body = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType CName -Force -ErrorAction Stop`;
   } else {
-    script = `Get-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType '${psq(recordType)}' -ErrorAction Stop | Remove-DnsServerResourceRecord -ZoneName '${z}' -Force; Write-Output 'ok'`;
+    body = `Get-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType '${psq(recordType)}' -ErrorAction Stop | Remove-DnsServerResourceRecord -ZoneName '${z}' -Force`;
   }
-  return !!(await runPS(serverIp, script, auth, true) || '').includes('ok');
+  // A record the server no longer has throws under -ErrorAction Stop; report that
+  // distinctly (the caller treats it as success) and rethrow everything else.
+  const script = `try { ${body}; Write-Output '${DELETE_OK_MARKER}' } catch { if (($_ | Out-String) -match '${NOT_FOUND_PATTERN}') { Write-Output '${NOT_FOUND_MARKER}' } else { throw } }`;
+  return interpretDeleteResult(await runPS(serverIp, script, auth, true));
+}
+
+async function removeDnsRecord(serverIp, zoneName, hostname, recordType, recordData, auth) {
+  return (await removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, recordData, auth)).outcome === 'removed';
 }
 
 async function addDnsZone(serverIp, zoneName, zoneType, replicationScope, auth) {
@@ -934,6 +942,7 @@ module.exports = {
   addDnsMxRecord,
   addDnsTxtRecord,
   removeDnsRecord,
+  removeDnsRecordOutcome,
   addDnsZone,
   addDnsForwarderZone,
   removeDnsZone,

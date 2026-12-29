@@ -262,11 +262,12 @@ function createV1Router(deps) {
       const rec = r.rows[0];
       const srv = await getServerWithAuth(rec.server_id);
       if (!srv) return fail(res, 404, 'SERVER_NOT_FOUND', 'DNS server not found');
-      const okp = await psWrite.removeDnsRecord(srv.ip, rec.zone_name, rec.hostname, rec.record_type, rec.record_data, srv.auth);
-      if (!okp) return fail(res, 502, 'DNS_OP_FAILED', 'Record deletion failed on the DNS server');
+      // A record the server no longer has counts as deleted (else its row is undeletable).
+      const del = await psWrite.removeDnsRecordOutcome(srv.ip, rec.zone_name, rec.hostname, rec.record_type, rec.record_data, srv.auth);
+      if (!del.ok) return fail(res, 502, 'DNS_OP_FAILED', 'Record deletion failed on the DNS server');
       await db.query('DELETE FROM dns_records WHERE id=$1', [parseInt(req.params.id)]).catch(() => {});
       if (req.audit) req.audit({ action: 'delete', entity_type: 'dns_record', entity_name: `${rec.hostname} ${rec.record_type}`, username: `apikey:${req.apiKey.name}` });
-      ok(res, { id: parseInt(req.params.id) });
+      ok(res, { id: parseInt(req.params.id), already_absent: del.outcome === 'not_found' });
     } catch (e) { internalError(res, 'DELETE /dns/records/:id', e); }
   });
 
