@@ -16,6 +16,7 @@ const forecastEngine  = require('./forecastEngine');   // { runForecasts(db) }
 const anomalyDetector = require('./anomalyDetector');   // { detectAnomalies(db), buildBaselines(db) }
 const healthScorer    = require('./healthScorer');      // { scoreSites(db) }
 const deviceClassifier = require('../api/deviceClassifier'); // { classifyDevice(mac,hostname), isMacRandomized(mac) }
+const { retentionTick } = require('./retention');
 const reportScheduler = require('./reportScheduler'); // { runDueReports(db), deliverSchedule(db,s), computeNextRun(s,from) }
 
 process.on('uncaughtException', (err) => {
@@ -30,6 +31,7 @@ process.on('unhandledRejection', (reason) => {
 // All 14 handles were previously discarded.
 const timers = [];
 function _every(fn, ms) { const t = setInterval(fn, ms); timers.push(t); return t; }
+function _once(fn, ms)  { const t = setTimeout(fn, ms);  timers.push(t); return t; }
 
 const db = new Pool({
   host:     process.env.DB_HOST     || 'localhost',
@@ -70,6 +72,9 @@ const INTERVAL_SITEHEALTH  = 15  * 60 * 1000;      // 15 minutes
 const INTERVAL_DNS_MONITOR = 20  * 60 * 1000;      // 20 minutes — DNS infra monitoring (servers polled in parallel)
 const INTERVAL_DIGEST      = 60  * 60 * 1000;      // hourly digest + nightly-baseline tick
 const INTERVAL_REPORTS     = 5 * 60 * 1000; // scheduled report delivery check (every 5 min)
+// Not a free choice: the DNS prune predicate needs a zone's stamp under 24 h old,
+// so the tick must get at least two chances inside every 24 h window.
+const INTERVAL_RETENTION   = 12 * 60 * 60 * 1000;  // 12 hours - data retention prune
 
 const lastLogEventTime = {};
 
@@ -487,6 +492,32 @@ async function pollAll(fn, label) {
   }
 }
 
+// Re-entrancy guard - a long backlog drain must never overlap the next trigger
+// or itself. retentionTick never rejects, but the catch keeps
+// retention from ever being able to kill the collector.
+let _retentionRunning = false;
+async function runRetention() {
+  if (_retentionRunning) {
+    log('[Retention] previous run still in progress - skipping this tick');
+    return;
+  }
+  _retentionRunning = true;
+  try {
+    await retentionTick(db, { log, warn }, {
+      batchSize: 5000,
+      maxPerTick: 500000,
+      maxZoneFraction: 0.98,
+      // clearInterval does not interrupt a tick awaiting a query; without this the
+      // next query hits a closed pool and the 13 s watchdog exits 1.
+      isShuttingDown: () => shuttingDown,
+    });
+  } catch (e) {
+    console.error('[Retention] error:', e.message);
+  } finally {
+    _retentionRunning = false;
+  }
+}
+
 async function main() {
   log('=== DDIVault Collector starting ===');
 
@@ -531,6 +562,11 @@ async function main() {
   _every(runDnsMonitor, INTERVAL_DNS_MONITOR);
   _every(hourlyTick,    INTERVAL_DIGEST);
   _every(runReportScheduler, INTERVAL_REPORTS);
+
+  // Armed as timers, NOT awaited in the startup sequence above: a backlog drain
+  // there would delay the collector reaching "running".
+  _once(runRetention, 90 * 1000);
+  _every(runRetention, INTERVAL_RETENTION);
 
   log('=== DDIVault Collector running ===');
 }
