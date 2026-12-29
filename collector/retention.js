@@ -214,9 +214,30 @@ WHERE c.oid = 'dns_records'::regclass AND r.rolname = current_user`;
 
 // Estimated dead fraction: file size against live rows x (summed column widths + ~28 bytes
 // of tuple/item overhead). An estimate, deliberately: pgstattuple is not guaranteed installed.
+// pg_stats is matched on the schema that actually holds dns_records, not current_schema().
+// Absent statistics come back as 0 and are treated as "cannot determine", never as bloat.
 const RECLAIM_BLOAT_SQL = `SELECT pg_relation_size('dns_records'::regclass) AS size_bytes,
   COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relid = 'dns_records'::regclass), 0) AS live,
-  COALESCE((SELECT SUM(avg_width) FROM pg_stats WHERE tablename = 'dns_records' AND schemaname = current_schema()), 0) AS width`;
+  COALESCE((SELECT SUM(avg_width) FROM pg_stats
+            WHERE tablename = 'dns_records'
+              AND schemaname = (SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                WHERE c.oid = 'dns_records'::regclass)), 0) AS width`;
+
+/** app_settings key holding the epoch-ms of the last successful reclaim; survives restarts. */
+const RECLAIM_LAST_RUN_KEY = 'retention_reclaim_last_run';
+
+/**
+ * Read the persisted last-run time. app_settings is freeform text, so the value is
+ * validated: only a plain non-negative integer that is not in the future counts;
+ * anything else reads as 0 (no record). Throws on a DB error (caller fails closed).
+ */
+async function readLastRun(db, nowMs) {
+  const r = await db.query(`SELECT value FROM app_settings WHERE key = $1 LIMIT 1`, [RECLAIM_LAST_RUN_KEY]);
+  const v = r.rows[0] && r.rows[0].value;
+  if (typeof v !== 'string' || !/^\d{1,15}$/.test(v)) return 0;
+  const n = Number(v);
+  return Number.isFinite(n) && n <= nowMs ? n : 0;
+}
 
 function inQuietWindow(now, start, end) {
   const h = now.getHours();
@@ -236,12 +257,24 @@ async function reclaim(db, ctx, opts = {}) {
   const o = { ...RECLAIM_DEFAULTS, ...(opts.reclaim || {}) };
   const state = o.state || reclaimState;
   const now = o.now || new Date();
+  // Fail CLOSED on any option that is not a finite number: NaN makes every `<` false,
+  // which would open the gates it is meant to close. Refused before any query.
+  const numeric = ['quietStartHour', 'quietEndHour', 'minIntervalMs', 'bloatThreshold', 'minBytes', 'fillfactor', 'lockTimeoutMs'];
+  for (const k of numeric) {
+    if (typeof o[k] !== 'number' || !Number.isFinite(o[k])) {
+      return { ran: false, reason: `invalid option: ${k}` };
+    }
+  }
+  if (o.now !== undefined && (!(o.now instanceof Date) || Number.isNaN(o.now.getTime()))) return { ran: false, reason: 'invalid option: now' };
   const skip = (reason) => { log(`[Retention] reclaim skipped: ${reason}`); return { ran: false, reason }; };
   let client = null;
   try {
     if (opts.isShuttingDown && opts.isShuttingDown()) return { ran: false, reason: 'shutting down' };
     if (!inQuietWindow(now, o.quietStartHour, o.quietEndHour)) return { ran: false, reason: 'outside quiet window' };
     if (now.getTime() - state.lastRunAt < o.minIntervalMs) return { ran: false, reason: 'ran recently' };
+    // Memory is reset by every restart/deploy; the persisted value is what holds the interval.
+    const persisted = await readLastRun(db, now.getTime());
+    if (now.getTime() - persisted < o.minIntervalMs) return { ran: false, reason: 'ran recently' };
 
     const own = await db.query(RECLAIM_OWNER_SQL);
     if (!own.rows[0] || own.rows[0].owned !== true) {
@@ -250,9 +283,13 @@ async function reclaim(db, ctx, opts = {}) {
     const b = await db.query(RECLAIM_BLOAT_SQL);
     const row = b.rows[0] || {};
     const size = Number(row.size_bytes) || 0;
-    const est = (Number(row.live) || 0) * ((Number(row.width) || 0) + 28);
+    const live = Number(row.live) || 0, width = Number(row.width) || 0;
+    if (!(live > 0) || !(width > 0)) {
+      return skip('table statistics unavailable (reset or not yet analyzed); cannot determine bloat');
+    }
+    const est = live * (width + 28);
     const bloat = size > 0 ? 1 - est / size : 0;
-    if (size < o.minBytes || bloat < o.bloatThreshold) {
+    if (size < o.minBytes || !(bloat >= o.bloatThreshold)) {
       return { ran: false, reason: 'bloat threshold not met' };
     }
 
@@ -261,6 +298,13 @@ async function reclaim(db, ctx, opts = {}) {
     await client.query(`ALTER TABLE dns_records SET (fillfactor = ${Number(o.fillfactor) | 0})`);
     await client.query('VACUUM FULL dns_records');
     state.lastRunAt = now.getTime();
+    try {
+      await db.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [RECLAIM_LAST_RUN_KEY, String(now.getTime())]);
+    } catch (e) {
+      console.error('[Retention] error: could not persist reclaim time:', e.message);
+    }
     log(`[Retention] reclaimed dns_records (estimated ${(bloat * 100).toFixed(0)}% dead, ${size} bytes before)`);
     return { ran: true, reason: null };
   } catch (e) {
@@ -268,7 +312,7 @@ async function reclaim(db, ctx, opts = {}) {
     return { ran: false, reason: `failed: ${e.message}` };
   } finally {
     if (client) {
-      try { await client.query(`SELECT set_config('lock_timeout', '0', false)`); } catch (_) { /* session may be dead */ }
+      try { await client.query('RESET lock_timeout'); } catch (_) { /* session may be dead */ }
       if (client !== db && typeof client.release === 'function') client.release();
     }
   }

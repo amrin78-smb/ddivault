@@ -377,13 +377,14 @@ const QUIET = new Date(2026, 0, 5, 2, 0, 0);   // 02:00 local, inside the defaul
 const NOON = new Date(2026, 0, 5, 12, 0, 0);
 
 /** A db that answers the reclaim gates. owned/size/live/width are configurable. */
-function reclaimDb({ owned = true, size = 1e9, live = 1000, width = 100, failOn = null } = {}) {
+function reclaimDb({ owned = true, size = 1e9, live = 1000, width = 100, failOn = null, lastRun = null } = {}) {
   const queries = [];
   return {
     queries,
     async query(sql, params) {
       queries.push({ sql, params });
       if (failOn && sql.includes(failOn)) throw new Error('boom: ' + failOn);
+      if (sql.includes('app_settings') && params && params[0] === 'retention_reclaim_last_run') return { rows: lastRun === null ? [] : [{ value: lastRun }] };
       if (sql.includes('relowner')) return { rows: [{ owned }] };
       if (sql.includes('pg_relation_size')) return { rows: [{ size_bytes: size, live, width }] };
       return { rows: [] };
@@ -465,6 +466,71 @@ test('reclaim: uses one checked-out client for SET and VACUUM, and releases it',
   assert.strictEqual(pooled.count('VACUUM'), 0);
   assert.ok(client.index('lock_timeout') < client.index('VACUUM FULL'));
   assert.strictEqual(released, 1);
+});
+
+test('reclaim: the min-interval gate survives a restart (persisted last run, empty memory)', async () => {
+  const db = reclaimDb({ lastRun: String(QUIET.getTime() - 3600 * 1000) });
+  const r = await reclaim(db, {}, rcfg({ state: { lastRunAt: 0 } }));
+  assert.deepStrictEqual(r, { ran: false, reason: 'ran recently' });
+  assert.strictEqual(db.count('VACUUM'), 0, 'a recent persisted run must close the gate');
+  const old = reclaimDb({ lastRun: String(QUIET.getTime() - 30 * 24 * 3600 * 1000) });
+  assert.strictEqual((await reclaim(old, {}, rcfg())).ran, true, 'an old persisted run must not block');
+});
+
+test('reclaim: a malformed persisted last-run value is ignored, not trusted', async () => {
+  for (const bad of ['abc', '', '-5', '1e400', String(QUIET.getTime() + 1e9), '12abc']) {
+    const db = reclaimDb({ lastRun: bad });
+    const r = await reclaim(db, {}, rcfg());
+    assert.strictEqual(r.ran, true, `value ${JSON.stringify(bad)} must be treated as no record`);
+  }
+});
+
+test('reclaim: a successful run persists its time to app_settings', async () => {
+  const db = reclaimDb();
+  await reclaim(db, {}, rcfg());
+  const w = db.queries.find(q => /INSERT INTO app_settings/.test(q.sql));
+  assert.ok(w, 'the last-run time must be written back');
+  assert.deepStrictEqual(w.params, ['retention_reclaim_last_run', String(QUIET.getTime())]);
+  assert.ok(db.index('INSERT INTO app_settings') > db.index('VACUUM FULL'), 'only after the rewrite succeeded');
+  const failed = reclaimDb({ failOn: 'VACUUM FULL' });
+  await reclaim(failed, {}, rcfg());
+  assert.strictEqual(failed.count('INSERT INTO app_settings'), 0, 'a failed run must not be recorded');
+});
+
+test('reclaim: missing statistics mean cannot determine, never bloat', async () => {
+  for (const o of [{ live: 0 }, { width: 0 }, { live: 0, width: 0 }, { live: null, width: null }]) {
+    const db = reclaimDb(o);
+    const r = await reclaim(db, {}, rcfg());
+    assert.strictEqual(r.ran, false, JSON.stringify(o));
+    assert.match(r.reason, /statistics/);
+    assert.strictEqual(db.count('VACUUM'), 0);
+  }
+});
+
+test('reclaim: a non-finite or invalid numeric option fails closed', async () => {
+  const bad = [{ bloatThreshold: NaN }, { minBytes: NaN }, { minIntervalMs: NaN }, { lockTimeoutMs: NaN },
+    { fillfactor: NaN }, { quietStartHour: NaN }, { quietEndHour: Infinity }, { minBytes: '64' }];
+  for (const o of bad) {
+    const db = reclaimDb();
+    const r = await reclaim(db, {}, rcfg(o));
+    assert.strictEqual(r.ran, false, JSON.stringify(o));
+    assert.match(r.reason, /invalid option/);
+    assert.strictEqual(db.count('VACUUM'), 0, JSON.stringify(o));
+    assert.strictEqual(db.queries.length, 0, 'refused before any query');
+  }
+});
+
+test('reclaim: shipped defaults are valid options (no injected clock)', async () => {
+  const r = await reclaim(reclaimDb(), {}, { reclaim: { state: { lastRunAt: 0 } } });
+  assert.doesNotMatch(r.reason || '', /invalid option/, 'defaults must not trip the option validation');
+});
+
+test('reclaim: restores lock_timeout with RESET, not a literal 0', async () => {
+  const db = reclaimDb();
+  await reclaim(db, {}, rcfg());
+  assert.ok(db.queries.some(q => q.sql.trim() === 'RESET lock_timeout'), 'RESET returns the session to its configured value');
+  assert.ok(!db.queries.some(q => q.sql.includes('set_config') && q.params && q.params[0] === '0'), 'no literal-0 reset');
+  assert.ok(db.index('RESET lock_timeout') > db.index('VACUUM FULL'));
 });
 
 /** Stage-aware fake for the tick: answers settings, counts and deletes. */
