@@ -1,4 +1,5 @@
 'use strict';
+const { applyFloor } = require('./settings');
 /**
  * Data retention: the policy table and the SQL predicate that decides which
  * dns_records rows are dead. The prune functions and the tick that composes
@@ -47,6 +48,58 @@ WHERE id IN (
 )`;
 }
 
+function log(msg) { console.log(`[${new Date().toISOString()}] ${msg}`); }
+
+/**
+ * Delete rows older than `days` from one time-based table, in bounded batches.
+ *
+ * Interruptible by design: the collector's shutdown clears its timers (which does
+ * not stop a tick already awaiting a query) then ends the pool, and a 13 s
+ * watchdog exits regardless. A delete loop is not idempotent-by-construction like
+ * the other writes, so `isShuttingDown()` is checked BEFORE every batch and the
+ * loop breaks cleanly; each batch is a short autocommit statement.
+ *
+ * 0 days = keep forever: no query at all. The policy floor is applied first.
+ * Never throws: a failure (including a missing table) is logged and ends only
+ * this table's work.
+ *
+ * @param {{table:string,column:string,floor:number}} policy
+ * @param {{batchSize:number,maxPerTick:number,isShuttingDown:()=>boolean}} opts
+ * @returns {Promise<{deleted:number,batches:number,stopped:boolean}>}
+ */
+async function pruneByAge(db, policy, days, opts) {
+  const { batchSize, maxPerTick, isShuttingDown } = opts;
+  const effective = applyFloor(days, policy.floor);
+  const result = { deleted: 0, batches: 0, stopped: false };
+  if (effective === 0) return result;
+
+  // table/column come from the fixed POLICIES list, never from input.
+  const sql = `DELETE FROM ${policy.table}
+WHERE id IN (
+  SELECT id FROM ${policy.table}
+  WHERE ${policy.column} < NOW() - make_interval(days => $1)
+  ORDER BY id
+  LIMIT $2
+)`;
+  try {
+    for (;;) {
+      if (isShuttingDown()) { result.stopped = true; break; }
+      if (result.deleted >= maxPerTick) { result.stopped = true; break; }
+      const r = await db.query(sql, [effective, batchSize]);
+      const n = r.rowCount || 0;
+      result.batches++;
+      result.deleted += n;
+      if (n < batchSize) break;
+    }
+  } catch (e) {
+    console.error('[Retention] error:', e.message);
+  }
+  if (result.deleted > 0) {
+    log(`[Retention] purged ${result.deleted} row(s) from ${policy.table} older than ${effective}d`);
+  }
+  return result;
+}
+
 /**
  * Seam for the retention tick. Task 6 composes the three prune functions here;
  * until then it does nothing and reports nothing deleted.
@@ -55,4 +108,4 @@ async function retentionTick(db, ctx, opts) { // eslint-disable-line no-unused-v
   return { deleted: 0 };
 }
 
-module.exports = { POLICIES, dnsPruneSql, retentionTick };
+module.exports = { POLICIES, dnsPruneSql, pruneByAge, retentionTick };

@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { getSettingInt, applyFloor } = require('../collector/settings');
-const { POLICIES, dnsPruneSql } = require('../collector/retention');
+const { POLICIES, dnsPruneSql, pruneByAge } = require('../collector/retention');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -118,4 +118,111 @@ test('dns predicate: keys on zone_id, never zone_name', () => {
   const sql = dnsPruneSql();
   assert.doesNotMatch(sql, /zone_name/, 'one zone name is several dns_zones rows, one per server');
   assert.match(sql, /z\.id = r\.zone_id/, 'joins on zone_id');
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Batched, shutdown-aware pruning of the time-based tables
+// ════════════════════════════════════════════════════════════════════════════
+
+const EVENTS = POLICIES.find(p => p.table === 'dhcp_events');
+
+/** A db whose DELETEs report the given rowCounts in order (then 0). */
+function dbDeleting(counts, onDelete) {
+  const db = fakeDb();
+  const base = db.query;
+  let i = 0;
+  db.query = (sql, params) => {
+    if (sql.includes('DELETE FROM')) {
+      db.queries.push({ sql, params });
+      if (onDelete) onDelete(i);
+      return Promise.resolve({ rowCount: counts[i++] || 0, rows: [] });
+    }
+    return base(sql, params);
+  };
+  return db;
+}
+const deletesOf = (db, table) => db.queries.filter(q => q.sql.includes('DELETE FROM ' + table));
+
+test('prune: 0 days issues no DELETE at all', async () => {
+  const db = dbDeleting([5]);
+  const r = await pruneByAge(db, EVENTS, 0, { batchSize: 10, maxPerTick: 100, isShuttingDown: () => false });
+  assert.strictEqual(db.queries.length, 0, 'keep-forever must issue no query of any kind');
+  assert.deepStrictEqual(r, { deleted: 0, batches: 0, stopped: false });
+});
+
+test('prune: a value below the floor is raised before the DELETE', async () => {
+  const db = dbDeleting([0]);
+  await pruneByAge(db, EVENTS, 1, { batchSize: 10, maxPerTick: 100, isShuttingDown: () => false });
+  const d = deletesOf(db, 'dhcp_events');
+  assert.strictEqual(d[0].params[0], 30, 'params[0] must carry the floored value, not 1');
+  assert.ok(d[0].sql.includes('make_interval(days => $1)'), 'interval must be parameterised');
+  assert.ok(!/INTERVAL\s+'/i.test(d[0].sql), 'no literal INTERVAL');
+  assert.strictEqual(d[0].params[1], 10, 'batch size is the LIMIT parameter');
+});
+
+test('prune: deletes in bounded batches, not one statement', async () => {
+  const db = dbDeleting([10, 10, 3]);
+  const r = await pruneByAge(db, EVENTS, 90, { batchSize: 10, maxPerTick: 1000, isShuttingDown: () => false });
+  assert.strictEqual(deletesOf(db, 'dhcp_events').length, 3, 'a short batch ends the loop');
+  assert.deepStrictEqual(r, { deleted: 23, batches: 3, stopped: false });
+  assert.ok(deletesOf(db, 'dhcp_events')[0].sql.includes('LIMIT $2'), 'each DELETE must be bounded');
+});
+
+test('prune: stops at maxPerTick and reports it', async () => {
+  const db = dbDeleting([10, 10, 10, 10, 10]);
+  const r = await pruneByAge(db, EVENTS, 90, { batchSize: 10, maxPerTick: 25, isShuttingDown: () => false });
+  assert.strictEqual(r.stopped, true, 'hitting the cap must be reported as stopped');
+  assert.strictEqual(r.deleted, 30);
+  assert.strictEqual(deletesOf(db, 'dhcp_events').length, 3, 'no batch may start once the cap is reached');
+});
+
+test('prune: stops immediately when isShuttingDown() turns true', async () => {
+  let down = false;
+  const db = dbDeleting([10, 10, 10, 10], (n) => { if (n === 1) down = true; });
+  const r = await pruneByAge(db, EVENTS, 90, { batchSize: 10, maxPerTick: 1000, isShuttingDown: () => down });
+  assert.strictEqual(deletesOf(db, 'dhcp_events').length, 2, 'no DELETE may be issued after shutdown begins');
+  assert.strictEqual(r.stopped, true);
+  // And a loop already shutting down issues nothing.
+  const db2 = dbDeleting([10]);
+  await pruneByAge(db2, EVENTS, 90, { batchSize: 10, maxPerTick: 1000, isShuttingDown: () => true });
+  assert.strictEqual(db2.queries.length, 0, 'shutdown already true: first batch must not start');
+});
+
+test('prune: an error on one table does not prevent the next', async () => {
+  const db = fakeDb();
+  db.query = (sql, params) => {
+    db.queries.push({ sql, params });
+    if (sql.includes('DELETE FROM dhcp_events')) return Promise.reject(new Error('boom'));
+    return Promise.resolve({ rowCount: 0, rows: [] });
+  };
+  const opts = { batchSize: 10, maxPerTick: 100, isShuttingDown: () => false };
+  const origErr = console.error; const errs = [];
+  console.error = (...a) => errs.push(a.join(' '));
+  try {
+    for (const p of POLICIES) await pruneByAge(db, p, 365, opts);
+  } finally { console.error = origErr; }
+  assert.strictEqual(deletesOf(db, 'dhcp_scope_history').length, 1, 'later tables must still run');
+  assert.strictEqual(deletesOf(db, 'lease_history').length, 1);
+  assert.ok(errs.some(e => e.startsWith('[Retention] error:') && e.includes('boom')), 'error logged with the [Retention] tag');
+});
+
+test('prune: a missing table is skipped, not fatal', async () => {
+  const db = fakeDb();
+  db.query = () => Promise.reject(Object.assign(new Error('relation "dhcp_events" does not exist'), { code: '42P01' }));
+  const origErr = console.error; console.error = () => {};
+  let r;
+  try {
+    r = await pruneByAge(db, EVENTS, 90, { batchSize: 10, maxPerTick: 100, isShuttingDown: () => false });
+  } finally { console.error = origErr; }
+  assert.deepStrictEqual(r, { deleted: 0, batches: 0, stopped: false });
+});
+
+test('prune: logs a [Retention] count when rows were deleted', async () => {
+  const db = dbDeleting([4]);
+  const origLog = console.log; const logs = [];
+  console.log = (...a) => logs.push(a.join(' '));
+  try {
+    await pruneByAge(db, EVENTS, 90, { batchSize: 10, maxPerTick: 100, isShuttingDown: () => false });
+  } finally { console.log = origLog; }
+  assert.ok(logs.some(l => l.includes('[Retention] purged 4 row(s) from dhcp_events older than 90d')), 'per-table count logged');
 });
