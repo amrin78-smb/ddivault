@@ -12,6 +12,9 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { getSettingInt, applyFloor } = require('../collector/settings');
+const { POLICIES, dnsPruneSql } = require('../collector/retention');
+const fs = require('node:fs');
+const path = require('node:path');
 
 /** Records every query; returns no rows. */
 function fakeDb() {
@@ -61,4 +64,51 @@ test('settings: a value below the floor is raised to the floor', async () => {
 
 test('settings: 0 bypasses the floor because it means keep-forever', async () => {
   assert.strictEqual(applyFloor(0, 30), 0, 'the floor must not raise 0, the only off switch');
+});
+
+test('settings: a negative value reads as keep-forever, never as the floor', async () => {
+  assert.strictEqual(applyFloor(-5, 30), 0, 'an operator typing -1 means off; raising it to the floor would silently prune 30 days of data');
+});
+
+const SCHEMA = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'schema.sql'), 'utf8');
+
+function tableBody(table) {
+  const m = SCHEMA.match(new RegExp('CREATE TABLE IF NOT EXISTS ' + table + ' \\(([\\s\\S]*?)\\n\\);'));
+  return m ? m[1] : null;
+}
+
+test('policies: every policy names a real table and timestamp column', () => {
+  assert.strictEqual(POLICIES.length, 3, 'exactly the three time-based tables');
+  for (const p of POLICIES) {
+    const body = tableBody(p.table);
+    assert.ok(body, p.table + ' must exist in schema.sql');
+    assert.match(body, new RegExp('\\b' + p.column + '\\s+TIMESTAMPTZ'), p.table + '.' + p.column + ' must be a timestamp column in schema.sql');
+  }
+});
+
+test('policies: dhcp_events floors at 30, dhcp_scope_history at 90, lease_history at 30', () => {
+  const floors = Object.fromEntries(POLICIES.map(p => [p.table, p.floor]));
+  assert.deepStrictEqual(floors, { dhcp_events: 30, dhcp_scope_history: 90, lease_history: 30 });
+});
+
+test('dns predicate: deletes only from eligible zones', () => {
+  const sql = dnsPruneSql();
+  assert.match(sql, /z\.zone_type = 'Primary'/, 'only Primary zones');
+  assert.match(sql, /z\.is_reverse = FALSE/, 'reverse zones excluded');
+  assert.match(sql, /z\.is_auto_created = FALSE/, 'auto-created zones excluded');
+});
+
+test('dns predicate: compares against the per-zone high-water mark, not now()', () => {
+  const sql = dnsPruneSql();
+  assert.match(sql, /MAX\(last_seen\)[\s\S]*GROUP BY zone_id/, 'high-water mark is MAX(last_seen) grouped by zone_id');
+  assert.match(sql, /r\.last_seen < hw\.high_water - make_interval\(days => \$1\)/, 'records compare to the high-water mark minus grace');
+  assert.doesNotMatch(sql, /last_seen\s*<\s*(NOW|now)\(\)/, 'an absolute-age rule would delete live BIND/PowerDNS records whose zone is never re-read');
+  assert.doesNotMatch(sql, /INTERVAL\s*'/i, 'intervals must be make_interval, never a literal');
+  assert.match(sql, /LIMIT \$2/, 'each statement is row-bounded');
+});
+
+test('dns predicate: keys on zone_id, never zone_name', () => {
+  const sql = dnsPruneSql();
+  assert.doesNotMatch(sql, /zone_name/, 'one zone name is several dns_zones rows, one per server');
+  assert.match(sql, /GROUP BY zone_id/);
 });

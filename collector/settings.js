@@ -19,9 +19,12 @@ async function getSettingInt(db, key, def) {
   }
 }
 
-/** Raise `value` to `floor`; 0 means keep-forever and is returned unchanged. */
+/**
+ * Raise `value` to `floor`. Any value <= 0 means keep-forever and returns 0:
+ * 0 is the product's only off switch, so a typed -1 must not become pruning.
+ */
 function applyFloor(value, floor) {
-  if (value === 0) return 0;
+  if (value <= 0) return 0;
   return Math.max(value, floor);
 }
 
