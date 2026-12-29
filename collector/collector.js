@@ -84,6 +84,18 @@ const INTERVAL_RETENTION   = 12 * 60 * 60 * 1000;  // 12 hours - data retention 
 // is always inside the window at some point. It is cheap (the gates short-circuit
 // before all but one query) and reclaim() self-limits to once per 7 days.
 const INTERVAL_RECLAIM     = 60 * 60 * 1000;       // 1 hour - reclaim gate check
+// ⛔ And it must NOT coincide with the prune tick. Both timers are anchored to process
+// start and 12 h is an exact multiple of 1 h, so an unoffset hourly reclaim fires in
+// the same turn as runRetention: the reclaim's ALTER/VACUUM then meets the prune's
+// in-flight DELETEs and aborts on the 5 s lock_timeout (a spurious `failed:` line about
+// once a day), or, in the other order, a prune batch blocks behind the VACUUM for up to
+// the full 15 min statement_timeout - which the 13 s shutdown watchdog CANNOT interrupt,
+// so a deploy landing in the overlap looks like a collector crash. Before the reclaim
+// got its own timer the two were strictly sequential inside one tick.
+// 30 min: half a reclaim period, so reclaim ticks land at 30 min past every hour-from-
+// start and prune ticks land on the hour-from-start - the maximum possible separation,
+// and never a multiple of INTERVAL_RETENTION.
+const RECLAIM_OFFSET       = 30 * 60 * 1000;       // 30 min past the prune tick
 
 const lastLogEventTime = {};
 
@@ -523,7 +535,9 @@ async function runRetention() {
     // The tick's return value used to be discarded, so a stage that failed was
     // invisible unless it happened to log on its own. One line per tick.
     const failed = r.stages.filter(s => !s.ok).map(s => `${s.name} (${s.error})`);
-    log(`[Retention] tick done: ${r.deleted} row(s) deleted${failed.length ? `, failed: ${failed.join(', ')}` : ''}`);
+    log(`[Retention] tick done: ${r.deleted} row(s) deleted`
+      + (r.zonesFailed ? `, ${r.zonesFailed} dns zone(s) failed` : '')
+      + (failed.length ? `, failed: ${failed.join(', ')}` : ''));
   } catch (e) {
     console.error('[Retention] error:', e.message);
   } finally {
@@ -596,7 +610,12 @@ async function main() {
   // there would delay the collector reaching "running".
   _once(runRetention, 90 * 1000);
   _every(runRetention, INTERVAL_RETENTION);
-  _every(runReclaim, INTERVAL_RECLAIM);
+  // Armed FROM the offset, not from process start, so every reclaim tick stays
+  // RECLAIM_OFFSET away from every prune tick for the life of the process.
+  _once(() => {
+    runReclaim();
+    _every(runReclaim, INTERVAL_RECLAIM);
+  }, RECLAIM_OFFSET);
 
   log('=== DDIVault Collector running ===');
 }

@@ -162,7 +162,10 @@ async function pruneDnsRecords(db, graceDays, opts) {
   if (!Number.isFinite(maxZoneFraction) || !(maxZoneFraction > 0)) {
     throw new Error(`pruneDnsRecords: maxZoneFraction must be a positive finite number (got ${maxZoneFraction})`);
   }
-  const result = { deleted: 0, zonesSkipped: 0 };
+  // zonesFailed is NOT cosmetic: per-zone isolation means a systemic DB failure logs
+  // one line per zone (~339 on production) and still returns deleted 0, which the
+  // tick's stage() would otherwise read as a clean run. See retentionTick.
+  const result = { deleted: 0, zonesSkipped: 0, zonesFailed: 0 };
   if (!(graceDays > 0)) return result; // 0 / negative / NaN = keep forever
   const sql = dnsPruneSql(true);
   try {
@@ -193,6 +196,7 @@ async function pruneDnsRecords(db, graceDays, opts) {
           if (n === 0 || n < batchSize) break;
         }
       } catch (e) {
+        result.zonesFailed++;
         console.error(`[Retention] error on dns zone ${z.zone_id}:`, e.message);
       }
     }
@@ -276,10 +280,39 @@ function inQuietWindow(now, start, end) {
 }
 
 /**
+ * Record a rewrite ATTEMPT against the min-interval gate.
+ *
+ * ⛔ Deliberately the ATTEMPT, not the success. Once the reclaim moved to its own
+ * hourly timer, stamping only on success meant a rewrite that hit statement_timeout
+ * retried at the next hour, and the next — up to four spells of ACCESS EXCLUSIVE on
+ * dns_records inside one 01:00-05:00 window, every night, where the old 12 h timer
+ * allowed at most one. An install where the rewrite CANNOT complete was then strictly
+ * worse off than before the timer was fixed. The 7-day interval must bound retries
+ * exactly as it bounds successes, so this is called before the first lock-taking
+ * statement and whatever the outcome.
+ *
+ * Only a REAL rewrite attempt reaches here: the ownership, statistics and bloat gates
+ * all return earlier and so never consume a week.
+ */
+async function recordReclaimAttempt(db, state, nowMs) {
+  state.lastRunAt = nowMs;
+  try {
+    await db.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+    [RECLAIM_LAST_RUN_KEY, String(nowMs)]);
+  } catch (e) {
+    // In-memory state still holds the interval for this process; a restart would
+    // forget it, which is the pre-existing (and safe-for-correctness) behaviour.
+    console.error('[Retention] error: could not persist reclaim time:', e.message);
+  }
+}
+
+/**
  * Rewrite dns_records to recover the space the prune freed. dns_records ONLY (D8).
  * Gates, in order, each returning {ran:false, reason} rather than throwing:
- * quiet window, min interval, ownership, bloat. Then lock_timeout, fillfactor,
- * VACUUM FULL on ONE pooled connection (a session SET does not follow a pool).
+ * quiet window, min interval, in-flight, ownership, bloat. Then lock_timeout,
+ * statement_timeout, the attempt stamp, fillfactor and VACUUM FULL, on ONE pooled
+ * connection (a session SET does not follow a pool).
  * Any failure is logged and returned as a reason; it never rejects.
  *
  * @returns {Promise<{ran:boolean, reason:string|null}>}
@@ -338,16 +371,13 @@ async function reclaim(db, ctx, opts = {}) {
     // neither bounds anything; both RESET in the finally below.
     await client.query(`SELECT set_config('lock_timeout', $1, false)`, [`${o.lockTimeoutMs}ms`]);
     await client.query(`SELECT set_config('statement_timeout', $1, false)`, [`${o.statementTimeoutMs}ms`]);
+    // ⛔ Stamped HERE, before the first statement that can take ACCESS EXCLUSIVE
+    // (ALTER TABLE does, not just the VACUUM), and NOT in the success path below: a
+    // rewrite that times out must consume its attempt or the hourly timer retries it
+    // every hour until the quiet window closes. See recordReclaimAttempt.
+    await recordReclaimAttempt(db, state, now.getTime());
     await client.query(`ALTER TABLE dns_records SET (fillfactor = ${Number(o.fillfactor) | 0})`);
     await client.query('VACUUM FULL dns_records');
-    state.lastRunAt = now.getTime();
-    try {
-      await db.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
-        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-      [RECLAIM_LAST_RUN_KEY, String(now.getTime())]);
-    } catch (e) {
-      console.error('[Retention] error: could not persist reclaim time:', e.message);
-    }
     log(`[Retention] reclaimed dns_records (estimated ${(bloat * 100).toFixed(0)}% dead, ${size} bytes before)`);
     return { ran: true, reason: null };
   } catch (e) {
@@ -380,18 +410,24 @@ const DNS_GRACE_DAYS = 7;
  * maxPerTick / maxZoneFraction: one rejection must not skip the remaining stages.
  * Never rejects. isShuttingDown is threaded to every stage and checked between them.
  *
- * @returns {Promise<{deleted:number, stages:Array<{name:string,ok:boolean,error?:string}>, reclaim:object|null}>}
+ * @returns {Promise<{deleted:number, zonesFailed:number, stages:Array<{name:string,ok:boolean,error?:string}>, reclaim:object|null}>}
  */
 async function retentionTick(db, ctx, opts = {}) {
   const o = { ...TICK_DEFAULTS, ...opts };
   const isShuttingDown = typeof o.isShuttingDown === 'function' ? o.isShuttingDown : () => false;
   const popts = { batchSize: o.batchSize, maxPerTick: o.maxPerTick, maxZoneFraction: o.maxZoneFraction, isShuttingDown };
-  const out = { deleted: 0, stages: [], reclaim: null };
+  const out = { deleted: 0, zonesFailed: 0, stages: [], reclaim: null };
   const stage = async (name, fn) => {
     if (isShuttingDown()) { out.stages.push({ name, ok: false, error: 'shutting down' }); return null; }
     try {
       const r = await fn();
-      out.stages.push({ name, ok: true });
+      // ⛔ A stage that RESOLVES is not necessarily a stage that WORKED. pruneDnsRecords
+      // isolates per zone, so a total DB failure resolves with deleted 0 and a non-zero
+      // zonesFailed; reporting that as ok made the tick summary claim a clean run over
+      // ~339 failed zones. Any stage reporting zonesFailed is judged on it.
+      const failedZones = r && Number(r.zonesFailed) > 0 ? Number(r.zonesFailed) : 0;
+      if (failedZones > 0) out.stages.push({ name, ok: false, error: `${failedZones} zone(s) failed` });
+      else out.stages.push({ name, ok: true });
       return r;
     } catch (e) {
       console.error('[Retention] error:', e.message);
@@ -407,7 +443,7 @@ async function retentionTick(db, ctx, opts = {}) {
     }
     const grace = days > 0 ? DNS_GRACE_DAYS : 0; // D9: 0 keeps everything, DNS included
     const d = await stage('dns_records', () => pruneDnsRecords(db, grace, popts));
-    if (d) out.deleted += d.deleted;
+    if (d) { out.deleted += d.deleted; out.zonesFailed += d.zonesFailed || 0; }
     out.reclaim = await stage('reclaim', () => reclaim(db, ctx, { ...popts, reclaim: o.reclaim }));
   } catch (e) {
     console.error('[Retention] error:', e.message);

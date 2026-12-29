@@ -277,10 +277,13 @@ retention.js
   retentionTick(db, ctx, opts) — prune dhcp_events/dhcp_scope_history/lease_history by own timestamp + dns_records by per-zone proof stamps, then reclaim; bounded batches, stops on shutdown, never rejects
     ctx  = { log, warn }
     opts = { batchSize, maxPerTick, maxZoneFraction, isShuttingDown, reclaim } — EVERY bound lives here; defaults in TICK_DEFAULTS
-    returns { deleted, stages: [{name, ok, error?}], reclaim }
+    returns { deleted, zonesFailed, stages: [{name, ok, error?}], reclaim }
+    ⛔ a stage that RESOLVES is not necessarily ok: a non-zero `zonesFailed` on a stage result makes that stage report `ok:false`
   reclaim(db, ctx, opts) — guarded `VACUUM FULL dns_records`. Gates (quiet window, min interval, in-flight, ownership, bloat) each return `{ran:false, reason}` and LOG it. Bounds the wait with lock_timeout AND the hold with statement_timeout, both RESET after
+    ⛔ records the ATTEMPT, not the success: `state.lastRunAt` + the `retention_reclaim_last_run` key are written BEFORE the first lock-taking statement, so a timed-out rewrite cannot retry on the next hourly tick. The ownership/statistics/bloat gates return earlier and so never consume an attempt
   RECLAIM_DEFAULTS — quiet window / min interval / bloat / fillfactor / both timeouts. NOT settings, and no Settings surface is planned
-  POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords (isolated per zone)
+  POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge
+  pruneDnsRecords(db, graceDays, opts) — isolated per zone; returns { deleted, zonesSkipped, zonesFailed }
 settings.js
   getSettingInt(db, key, default) — app_settings int; absent/malformed -> default
   applyFloor(value, floor) — 0 = keep forever, else max(value, floor); a NEGATIVE value also means keep forever and warns ONCE per process

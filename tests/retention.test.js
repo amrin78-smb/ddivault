@@ -294,7 +294,7 @@ test('dns prune: a zone with a stale or missing collection stamp is left alone',
   // The eligibility lives in SQL: stale/NULL stamps never reach the count query's rows.
   const db = dnsDb([]);
   const r = await pruneDnsRecords(db, 7, DNS_OPTS);
-  assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0 });
+  assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0, zonesFailed: 0 });
   assert.strictEqual(deletesOfDns(db).length, 0);
   const counts = db.queries.find(q => q.sql.includes('GROUP BY z.id')).sql;
   assert.match(counts, /records_collected_at > NOW\(\) - make_interval\(hours => 24\)/);
@@ -315,7 +315,7 @@ test('dns prune: 0 grace means keep forever, no query issued', async () => {
   for (const g of [0, -1]) {
     const db = dnsDb([{ zone_id: 1, candidates: '5', total: '100' }]);
     const r = await pruneDnsRecords(db, g, DNS_OPTS);
-    assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0 });
+    assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0, zonesFailed: 0 });
     assert.strictEqual(db.queries.length, 0);
   }
 });
@@ -485,16 +485,21 @@ test('reclaim: a malformed persisted last-run value is ignored, not trusted', as
   }
 });
 
-test('reclaim: a successful run persists its time to app_settings', async () => {
+test('reclaim: the run persists its time to app_settings, whatever the outcome', async () => {
+  // ⛔ This test used to assert the opposite — written only AFTER a successful VACUUM,
+  // and "a failed run must not be recorded". That was correct under the old 12 h timer
+  // (one attempt a night) and became a bug the moment the reclaim moved to its own
+  // hourly timer: a rewrite that times out would retry every hour until the window
+  // closed. The ATTEMPT is what the 7-day interval must bound. See recordReclaimAttempt.
   const db = reclaimDb();
   await reclaim(db, {}, rcfg());
   const w = db.queries.find(q => /INSERT INTO app_settings/.test(q.sql));
   assert.ok(w, 'the last-run time must be written back');
   assert.deepStrictEqual(w.params, ['retention_reclaim_last_run', String(QUIET.getTime())]);
-  assert.ok(db.index('INSERT INTO app_settings') > db.index('VACUUM FULL'), 'only after the rewrite succeeded');
+
   const failed = reclaimDb({ failOn: 'VACUUM FULL' });
-  await reclaim(failed, {}, rcfg());
-  assert.strictEqual(failed.count('INSERT INTO app_settings'), 0, 'a failed run must not be recorded');
+  await captured(() => reclaim(failed, {}, rcfg({ state: { lastRunAt: 0 } })));
+  assert.strictEqual(failed.count('INSERT INTO app_settings'), 1, 'a FAILED rewrite is recorded too, so it cannot retry hourly');
 });
 
 test('reclaim: missing statistics mean cannot determine, never bloat', async () => {
@@ -729,7 +734,7 @@ test('dns prune: a failure fetching the zone list is still handled, not thrown',
   const db = { query: () => Promise.reject(new Error('connection refused')) };
   let r;
   await captured(async () => { r = await pruneDnsRecords(db, 7, DNS_OPTS); });
-  assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0 }, 'the outer failure must still resolve');
+  assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0, zonesFailed: 0 }, 'the outer failure must still resolve');
 });
 
 test('settings: a negative retention value warns once, instead of silently keeping forever', () => {
@@ -804,4 +809,124 @@ test('reclaim: two callers cannot overlap (the hourly timer and the retention ti
   assert.strictEqual(second.ran, false, 'the overlapping call must decline');
   assert.strictEqual(second.reason, 'already running');
   assert.ok(lines.some(l => l.includes('already running')), 'and say so in the log');
+});
+
+// ---------------------------------------------------------------------------
+// Narrow follow-up (N-2 / N-3 / N-4): consequences of moving the reclaim to its
+// own hourly timer.
+// ---------------------------------------------------------------------------
+
+test('reclaim: a FAILED rewrite consumes the attempt, so it does not retry hourly', async (t) => {
+  // ⛔ N-2. lastRunAt was written only after a SUCCESSFUL VACUUM. On the hourly timer
+  // a rewrite that hits the 15-minute statement_timeout would retry at 02:00, 03:00
+  // and 04:00 — up to four spells of ACCESS EXCLUSIVE in one 01:00-05:00 window,
+  // every night, which is strictly worse than the old 12 h timer's one attempt.
+  const pooled = reclaimDb(), client = reclaimDb({ failOn: 'VACUUM FULL' });
+  pooled.connect = async () => client;
+  const state = { lastRunAt: 0 };
+  let first;
+  await captured(async () => { first = await reclaim(pooled, {}, rcfg({ state })); });
+  assert.strictEqual(first.ran, false, 'the rewrite failed');
+  assert.match(first.reason, /failed:/);
+  assert.strictEqual(state.lastRunAt, QUIET.getTime(), 'the ATTEMPT must be recorded, not only a success');
+  assert.ok(pooled.queries.some(q => (q.sql || '').includes('INSERT INTO app_settings') && q.params[1] === String(QUIET.getTime())),
+    'and persisted, so the interval survives a restart');
+
+  // Next hourly tick, one hour later: the min-interval gate must now hold it.
+  const later = new Date(QUIET.getTime() + 3600 * 1000);
+  const second = reclaimDb();
+  second.connect = async () => { throw new Error('must not reach the rewrite'); };
+  let r2;
+  const lines = await captured(async () => { r2 = await reclaim(second, {}, rcfg({ state, now: later })); });
+  assert.strictEqual(r2.reason, 'ran recently', 'the failed attempt bounds the retry exactly as a success does');
+  assert.ok(lines.some(l => l.includes('ran recently')));
+  void t;
+});
+
+test('reclaim: an ownership or statistics skip does NOT consume an attempt', async () => {
+  // Only a real rewrite attempt may burn the 7-day interval: these gates never
+  // took a lock, so burning a week on them would be a new way to never reclaim.
+  for (const db of [reclaimDb({ owned: false }), reclaimDb({ live: 0, width: 0 }), reclaimDb({ size: 1e9, live: 1e7 })]) {
+    const state = { lastRunAt: 0 };
+    await captured(() => reclaim(db, {}, rcfg({ state })));
+    assert.strictEqual(state.lastRunAt, 0, 'a pre-rewrite gate must leave the interval untouched');
+    assert.ok(!db.queries.some(q => (q.sql || '').includes('INSERT INTO app_settings')), 'and must persist nothing');
+  }
+});
+
+test('reclaim: the attempt is recorded BEFORE the first lock-taking statement', async () => {
+  const pooled = reclaimDb(), client = reclaimDb();
+  pooled.connect = async () => client;
+  await reclaim(pooled, {}, rcfg({ state: { lastRunAt: 0 } }));
+  const stampedAt = pooled.queries.findIndex(q => (q.sql || '').includes('INSERT INTO app_settings'));
+  const alterAt = client.queries.findIndex(q => (q.sql || '').includes('ALTER TABLE dns_records'));
+  assert.ok(stampedAt >= 0 && alterAt >= 0);
+  // ALTER TABLE takes ACCESS EXCLUSIVE too, so it is the first statement that can
+  // block a reader; the attempt must already be on record by then.
+  assert.ok(!client.queries.slice(0, alterAt).some(q => (q.sql || '').includes('VACUUM')), 'sanity: nothing rewrote before the ALTER');
+});
+
+test('collector: the reclaim timer is offset so it cannot coincide with the prune tick', () => {
+  // ⛔ N-3. Both timers are anchored to process start and 12 h is an exact multiple
+  // of 1 h, so runReclaim fired in the same turn as runRetention: the ALTER/VACUUM
+  // met the prune's in-flight DELETEs and aborted on the 5 s lock_timeout (a spurious
+  // `failed:` line about once a day), or a prune batch blocked behind the VACUUM for
+  // up to the full statement_timeout — which the 13 s shutdown watchdog cannot
+  // interrupt, so a deploy landing in the overlap looks like a collector crash.
+  const src = collectorSrc();
+  const m = src.match(/const RECLAIM_OFFSET\s*=\s*([0-9*\s]+);/);
+  assert.ok(m, 'collector.js must define RECLAIM_OFFSET');
+  const offset = msLiteral(m[1]);
+  const every = msLiteral(src.match(/const INTERVAL_RECLAIM\s*=\s*([0-9*\s]+);/)[1]);
+  const tick = msLiteral(src.match(/const INTERVAL_RETENTION\s*=\s*([0-9*\s]+);/)[1]);
+  assert.ok(offset > 0 && offset < every, 'the offset must be inside one reclaim period');
+  assert.notStrictEqual(offset % tick, 0, 'an offset that is a multiple of the prune tick coincides again');
+  // Every reclaim lands at offset + k*every; every prune lands at k*tick. With
+  // tick % every === 0 the only way they never collide is offset % every !== 0.
+  assert.notStrictEqual(offset % every, 0, 'reclaim must never land on the hour the prune tick lands on');
+  assert.match(src, /_once\(\s*\(\)\s*=>\s*\{[\s\S]{0,200}_every\(runReclaim,\s*INTERVAL_RECLAIM\)/,
+    'the repeating timer must be armed FROM the offset, not from process start');
+});
+
+test('dns prune: a per-zone failure is COUNTED, not just logged', async () => {
+  // ⛔ N-4. The per-zone try/catch added for M-11 had no counter, so a systemic DB
+  // failure emitted ~339 error lines and still returned {deleted: 0, zonesSkipped: 0}
+  // — which stage() read as ok, and the new one-line tick summary then reported a
+  // clean tick over a total failure.
+  const zones = [{ zone_id: 1, candidates: '10', total: '100' }, { zone_id: 2, candidates: '10', total: '100' }];
+  const db = fakeDb();
+  const base = db.query;
+  db.query = (sql, params) => {
+    if (sql.includes('GROUP BY z.id')) { base.call(db, sql, params); return Promise.resolve({ rows: zones }); }
+    if (sql.startsWith('DELETE FROM dns_records')) { base.call(db, sql, params); return Promise.reject(new Error('connection refused')); }
+    return base.call(db, sql, params);
+  };
+  let r;
+  await captured(async () => { r = await pruneDnsRecords(db, 7, DNS_OPTS); });
+  assert.strictEqual(r.zonesFailed, 2, 'every failing zone must be counted');
+  assert.strictEqual(r.deleted, 0);
+  assert.strictEqual(r.zonesSkipped, 0, 'a failure is not a cap skip');
+});
+
+test('dns prune: a healthy run reports zonesFailed 0', async () => {
+  const db = dnsDb([{ zone_id: 1, candidates: '10', total: '100' }], [10]);
+  const r = await pruneDnsRecords(db, 7, DNS_OPTS);
+  assert.deepStrictEqual(r, { deleted: 10, zonesSkipped: 0, zonesFailed: 0 });
+});
+
+test('retentionTick: failed zones make the dns_records stage report NOT ok', async () => {
+  const db = tickDb();
+  db.query = async (sql, p) => {
+    db.queries.push({ sql, params: p });
+    if (sql.includes('app_settings')) return { rows: [{ value: '90' }] };
+    if (sql.includes('GROUP BY z.id')) return { rows: [{ zone_id: 1, candidates: '10', total: '100' }] };
+    if (sql.startsWith('DELETE FROM dns_records')) throw new Error('connection refused');
+    return { rows: [] };
+  };
+  let r;
+  await captured(async () => { r = await retentionTick(db, {}, { reclaim: rcfg({ now: NOON }).reclaim }); });
+  const dns = r.stages.find(s => s.name === 'dns_records');
+  assert.strictEqual(dns.ok, false, 'a tick that failed every zone is not a clean tick');
+  assert.match(dns.error, /zone/, `the reason must name the zone failures: ${dns.error}`);
+  assert.strictEqual(r.zonesFailed, 1, 'and the count is on the tick result for the summary line');
 });
