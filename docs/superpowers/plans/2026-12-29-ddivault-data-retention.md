@@ -637,8 +637,35 @@ git commit -m "DDIVault <version>: honour the retention setting across four tabl
 
 ---
 
-## Still outstanding, not covered by any task
+## Measured evidence for the floors (2026-12-29, production)
 
-`dhcp_scope_history` and `lease_history` have **never been measured** — the VPN was down. Their floors (90 and 30) are reasoned from `forecastEngine.js:139-145` and the DHCP log-tail re-insert loop, not from their data. Measure before Task 4 ships to production.
+Both previously-unmeasured tables are now measured, and both floors are confirmed.
+
+| table | timestamp column | rows | size | within 30d | within 90d | **older than 90d** | rows/day |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `dhcp_events` | `event_time` | 2,368,104 | 879 MB | — | 1,399,654 | **968,450 (41%)** | — |
+| `dhcp_scope_history` | `recorded_at` | 1,925,106 | 270 MB | 336,882 | 985,179 | **939,927 (49%)** | ~11,232 |
+| `lease_history` | `event_time` | 805,527 | 141 MB | 154,614 | 475,973 | **329,554 (41%)** | ~4,541 |
+| `dns_records` | `last_seen` | 298,922 | 333 MB | — | — | **278,331 (93%) orphan** | — |
+
+At the default 90-day setting this removes roughly **2.52 million rows**.
+
+**`dhcp_scope_history` floor 90 — confirmed.** It holds 208 distinct days over a 208-day span, so
+collection is continuous with no gaps. `collector/forecastEngine.js:139-145` reads exactly 30 days and
+`buildBaselines` needs a ≥7-day span; a 90-day floor keeps 336,882 rows inside the forecast window,
+about three times what the engine reads. A floor of 30 would leave the engine reading precisely to the
+edge of the data, which is the §5.10 failure mode.
+
+**`lease_history` floor 30 — confirmed, on different grounds.** It has exactly **one** reader,
+`GET /api/leases/ip/:ip/history` (`api/queryScope.js:136-144`), and it applies **no time window**, so
+no feature has a minimum and nothing breaks at any value — the only cost is how far back an IP's lease
+trail reaches. Its binding floor is the one it inherits from `dhcp_events`: `collector/writers.js:397-410`
+writes it gated on that table's `isNew` dedupe, so deleting a `dhcp_events` row still present in a
+day-named log file re-appends a duplicate lease row. The two floors must therefore match, and 30 is
+comfortably above the ~8-day log-tail window.
+
+Note both `dhcp_events` and `lease_history` begin on 2026-08-04 — the day the DHCP log feed came alive.
+
+## Still outstanding, not covered by any task
 
 Also deliberately out of scope, flagged in the spec: the retention clamp in `ReportsTab.tsx` is client-side only, so `api/reports.js:170-176` still resolves a `90d` preset to 90 days whatever the setting says. Once retention actually deletes, that becomes a live exposure.
