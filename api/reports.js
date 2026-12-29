@@ -630,7 +630,11 @@ async function reportDnsZones(db, q, allowedSiteIds) {
             (SELECT COUNT(*) FROM dns_records rc WHERE rc.zone_id = z.id AND rc.record_type='MX') AS mx_count,
             (SELECT COUNT(*) FROM dns_records rc WHERE rc.zone_id = z.id AND rc.record_type='PTR') AS ptr_count,
             (SELECT COUNT(*) FROM dns_records rc WHERE rc.zone_id = z.id AND rc.record_type='TXT') AS txt_count,
-            (SELECT COUNT(*) FROM dns_records rc WHERE rc.zone_id = z.id AND rc.last_seen < NOW() - INTERVAL '90 days') AS stale_count
+            (SELECT COUNT(*) FROM dns_stale_records sr WHERE sr.zone_id = z.id) AS stale_count,
+            z.stale_checked_at,
+            -- Coverage horizon: stamp refreshed within 6 h (18 monitor cycles of 20 min).
+            -- NULL (reverse / DHCP-only zones) and old stamps (last read failed) are not covered.
+            (z.stale_checked_at IS NOT NULL AND z.stale_checked_at > NOW() - INTERVAL '6 hours') AS stale_covered
        FROM dns_zones z JOIN ddi_servers srv ON srv.id = z.server_id
        ${where}
       ORDER BY z.zone_name`, params);
@@ -642,7 +646,8 @@ async function reportDnsZones(db, q, allowedSiteIds) {
     type: x.zone_type || (x.is_reverse ? 'Reverse' : 'Primary'),
     records: x.record_count || 0,
     a: x.a_count, cname: x.cname_count, mx: x.mx_count, ptr: x.ptr_count, txt: x.txt_count,
-    stale: parseInt(x.stale_count) || 0,
+    // '—' where the stale feed has no fresh coverage: unknown is not zero.
+    stale: x.stale_covered ? (parseInt(x.stale_count) || 0) : '—',
     serial: x.soa_serial != null ? String(x.soa_serial) : '—',
     _lag: x.replication_lag,
   }));
@@ -656,14 +661,14 @@ async function reportDnsZones(db, q, allowedSiteIds) {
       { key: 'cname', label: 'CNAME', width: 50, align: 'right' },
       { key: 'mx', label: 'MX', width: 36, align: 'right' },
       { key: 'ptr', label: 'PTR', width: 40, align: 'right' },
-      { key: 'stale', label: 'Stale 90d+', width: 60, align: 'right', color: r => r.stale > 0 ? YELLOW : null },
+      { key: 'stale', label: 'Stale 90d+', width: 60, align: 'right', color: r => (typeof r.stale === 'number' && r.stale > 0) ? YELLOW : null },
       { key: 'serial', label: 'SOA Serial', width: 80, align: 'right' },
     ],
     rows,
     summary: [
       { label: 'Total Zones', value: rows.length },
       { label: 'Total Records', value: rows.reduce((a, b) => a + (b.records || 0), 0) },
-      { label: 'Stale Records', value: rows.reduce((a, b) => a + b.stale, 0), color: YELLOW },
+      { label: 'Stale Records', value: rows.reduce((a, b) => a + (typeof b.stale === 'number' ? b.stale : 0), 0), color: YELLOW },
       { label: 'Replication Lag', value: rows.filter(r => r._lag).length, color: RED },
     ],
     drill: { entity: 'zone', idKey: '_id' },
@@ -1833,8 +1838,10 @@ function createReportsRouter(db) {
           `SELECT hostname, record_type, record_data, ttl, last_seen
              FROM dns_records WHERE zone_id = $1 ORDER BY record_type, hostname LIMIT 200`, [id]);
         const staleCount = await db.query(
-          `SELECT COUNT(*)::int AS c FROM dns_records
-            WHERE zone_id = $1 AND last_seen < NOW() - INTERVAL '90 days'`, [id]);
+          `SELECT (SELECT COUNT(*)::int FROM dns_stale_records WHERE zone_id = z.id) AS c,
+                  (z.stale_checked_at IS NOT NULL AND z.stale_checked_at > NOW() - INTERVAL '6 hours') AS covered
+             FROM dns_zones z WHERE z.id = $1`, [id]);
+        const sc = staleCount.rows[0] || {};
         return res.json({
           title: z.zone_name,
           subtitle: z.server,
@@ -1843,7 +1850,7 @@ function createReportsRouter(db) {
             { label: 'Server', value: z.server },
             { label: 'Type', value: z.zone_type || (z.is_reverse ? 'Reverse' : 'Primary') },
             { label: 'Records', value: num(z.record_count) },
-            { label: 'Stale (90d+)', value: (staleCount.rows[0] && staleCount.rows[0].c) || 0, color: (staleCount.rows[0] && staleCount.rows[0].c) > 0 ? YELLOW : GREEN },
+            { label: 'Stale records', value: sc.covered ? num(sc.c || 0) : '—', color: sc.covered ? (sc.c > 0 ? YELLOW : GREEN) : undefined },
           ],
           tables: [{
             title: 'Records (up to 200)',
