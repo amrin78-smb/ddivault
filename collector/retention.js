@@ -1,5 +1,5 @@
 'use strict';
-const { applyFloor } = require('./settings');
+const { applyFloor, getSettingInt } = require('./settings');
 /**
  * Data retention: the policy table and the SQL predicate that decides which
  * dns_records rows are dead. The prune functions and the tick that composes
@@ -194,12 +194,136 @@ async function pruneDnsRecords(db, graceDays, opts) {
   return result;
 }
 
-/**
- * Seam for the retention tick. Task 6 composes the three prune functions here;
- * until then it does nothing and reports nothing deleted.
- */
-async function retentionTick(db, ctx, opts) { // eslint-disable-line no-unused-vars
-  return { deleted: 0 };
+/** Reclaim defaults. Overridable per call through opts.reclaim (Task 11 wires settings). */
+const RECLAIM_DEFAULTS = {
+  quietStartHour: 1,        // server-local hour the quiet window opens (inclusive)
+  quietEndHour: 5,          // ... and closes (exclusive); start > end wraps midnight
+  minIntervalMs: 7 * 24 * 3600 * 1000, // never more than once a week
+  bloatThreshold: 0.5,      // fraction of the file that is estimated dead space
+  minBytes: 64 * 1024 * 1024, // ignore tables too small for a rewrite to matter
+  fillfactor: 90,           // headroom so ~99.8% HOT updates survive the repack
+  lockTimeoutMs: 5000,      // VACUUM FULL aborts after this rather than queueing
+};
+
+/** Module-level run record, so the min-interval holds across ticks. Tests pass opts.reclaim.state. */
+const reclaimState = { lastRunAt: 0 };
+
+const RECLAIM_OWNER_SQL = `SELECT (c.relowner = r.oid OR r.rolsuper) AS owned
+FROM pg_class c, pg_roles r
+WHERE c.oid = 'dns_records'::regclass AND r.rolname = current_user`;
+
+// Estimated dead fraction: file size against live rows x (summed column widths + ~28 bytes
+// of tuple/item overhead). An estimate, deliberately: pgstattuple is not guaranteed installed.
+const RECLAIM_BLOAT_SQL = `SELECT pg_relation_size('dns_records'::regclass) AS size_bytes,
+  COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relid = 'dns_records'::regclass), 0) AS live,
+  COALESCE((SELECT SUM(avg_width) FROM pg_stats WHERE tablename = 'dns_records' AND schemaname = current_schema()), 0) AS width`;
+
+function inQuietWindow(now, start, end) {
+  const h = now.getHours();
+  return start <= end ? (h >= start && h < end) : (h >= start || h < end);
 }
 
-module.exports = { POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, retentionTick };
+/**
+ * Rewrite dns_records to recover the space the prune freed. dns_records ONLY (D8).
+ * Gates, in order, each returning {ran:false, reason} rather than throwing:
+ * quiet window, min interval, ownership, bloat. Then lock_timeout, fillfactor,
+ * VACUUM FULL on ONE pooled connection (a session SET does not follow a pool).
+ * Any failure is logged and returned as a reason; it never rejects.
+ *
+ * @returns {Promise<{ran:boolean, reason:string|null}>}
+ */
+async function reclaim(db, ctx, opts = {}) {
+  const o = { ...RECLAIM_DEFAULTS, ...(opts.reclaim || {}) };
+  const state = o.state || reclaimState;
+  const now = o.now || new Date();
+  const skip = (reason) => { log(`[Retention] reclaim skipped: ${reason}`); return { ran: false, reason }; };
+  let client = null;
+  try {
+    if (opts.isShuttingDown && opts.isShuttingDown()) return { ran: false, reason: 'shutting down' };
+    if (!inQuietWindow(now, o.quietStartHour, o.quietEndHour)) return { ran: false, reason: 'outside quiet window' };
+    if (now.getTime() - state.lastRunAt < o.minIntervalMs) return { ran: false, reason: 'ran recently' };
+
+    const own = await db.query(RECLAIM_OWNER_SQL);
+    if (!own.rows[0] || own.rows[0].owned !== true) {
+      return skip('dns_records is not owned by the collector role (installer skips the ownership step when no database password is found)');
+    }
+    const b = await db.query(RECLAIM_BLOAT_SQL);
+    const row = b.rows[0] || {};
+    const size = Number(row.size_bytes) || 0;
+    const est = (Number(row.live) || 0) * ((Number(row.width) || 0) + 28);
+    const bloat = size > 0 ? 1 - est / size : 0;
+    if (size < o.minBytes || bloat < o.bloatThreshold) {
+      return { ran: false, reason: 'bloat threshold not met' };
+    }
+
+    client = typeof db.connect === 'function' ? await db.connect() : db;
+    await client.query(`SELECT set_config('lock_timeout', $1, false)`, [`${o.lockTimeoutMs}ms`]);
+    await client.query(`ALTER TABLE dns_records SET (fillfactor = ${Number(o.fillfactor) | 0})`);
+    await client.query('VACUUM FULL dns_records');
+    state.lastRunAt = now.getTime();
+    log(`[Retention] reclaimed dns_records (estimated ${(bloat * 100).toFixed(0)}% dead, ${size} bytes before)`);
+    return { ran: true, reason: null };
+  } catch (e) {
+    console.error('[Retention] error:', e.message);
+    return { ran: false, reason: `failed: ${e.message}` };
+  } finally {
+    if (client) {
+      try { await client.query(`SELECT set_config('lock_timeout', '0', false)`); } catch (_) { /* session may be dead */ }
+      if (client !== db && typeof client.release === 'function') client.release();
+    }
+  }
+}
+
+/**
+ * Production-scale defaults. batchSize 5000: one batch is a single indexed DELETE of
+ * a few thousand rows, sub-second to a few seconds even with the secondary indexes,
+ * so it lands well inside the 13 s shutdown watchdog (the only wall-clock guard;
+ * there is no timer). maxPerTick 500000 per table: the ~968k dhcp_events backlog
+ * clears in two 12 h ticks, the 278k dns orphans in one. maxZoneFraction 0.98 as in
+ * pruneDnsRecords. DNS grace 7 days (3+ hourly syncs, D2/D3).
+ */
+const TICK_DEFAULTS = { batchSize: 5000, maxPerTick: 500000, maxZoneFraction: 0.98 };
+const DNS_GRACE_DAYS = 7;
+
+/**
+ * The retention tick: three time-based prunes, the dns_records prune, then the reclaim.
+ * Each stage is isolated, because the prune functions REJECT on a bad batchSize /
+ * maxPerTick / maxZoneFraction: one rejection must not skip the remaining stages.
+ * Never rejects. isShuttingDown is threaded to every stage and checked between them.
+ *
+ * @returns {Promise<{deleted:number, stages:Array<{name:string,ok:boolean,error?:string}>, reclaim:object|null}>}
+ */
+async function retentionTick(db, ctx, opts = {}) {
+  const o = { ...TICK_DEFAULTS, ...opts };
+  const isShuttingDown = typeof o.isShuttingDown === 'function' ? o.isShuttingDown : () => false;
+  const popts = { batchSize: o.batchSize, maxPerTick: o.maxPerTick, maxZoneFraction: o.maxZoneFraction, isShuttingDown };
+  const out = { deleted: 0, stages: [], reclaim: null };
+  const stage = async (name, fn) => {
+    if (isShuttingDown()) { out.stages.push({ name, ok: false, error: 'shutting down' }); return null; }
+    try {
+      const r = await fn();
+      out.stages.push({ name, ok: true });
+      return r;
+    } catch (e) {
+      console.error('[Retention] error:', e.message);
+      out.stages.push({ name, ok: false, error: e.message });
+      return null;
+    }
+  };
+  try {
+    const days = await getSettingInt(db, 'retention_days', 90);
+    for (const p of POLICIES) {
+      const r = await stage(p.table, () => pruneByAge(db, p, days, popts));
+      if (r) out.deleted += r.deleted;
+    }
+    const grace = days > 0 ? DNS_GRACE_DAYS : 0; // D9: 0 keeps everything, DNS included
+    const d = await stage('dns_records', () => pruneDnsRecords(db, grace, popts));
+    if (d) out.deleted += d.deleted;
+    out.reclaim = await stage('reclaim', () => reclaim(db, ctx, { ...popts, reclaim: o.reclaim }));
+  } catch (e) {
+    console.error('[Retention] error:', e.message);
+  }
+  return out;
+}
+
+module.exports = { POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, reclaim, retentionTick };

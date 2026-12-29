@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { getSettingInt, applyFloor } = require('../collector/settings');
-const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, dnsEligibilityClauses } = require('../collector/retention');
+const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, dnsEligibilityClauses, reclaim, retentionTick } = require('../collector/retention');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -367,4 +367,205 @@ test('dns prune: the count query and the DELETE share one eligibility predicate'
   await pruneDnsRecords(db, 7, DNS_OPTS);
   const counts = db.queries.find(q => q.sql.includes('GROUP BY z.id')).sql;
   assert.ok(counts.includes(frag), 'the count query measures the same predicate the DELETE applies');
+});
+
+// ---------------------------------------------------------------------------
+// Task 6: reclaim + retentionTick composition
+// ---------------------------------------------------------------------------
+
+const QUIET = new Date(2026, 0, 5, 2, 0, 0);   // 02:00 local, inside the default window
+const NOON = new Date(2026, 0, 5, 12, 0, 0);
+
+/** A db that answers the reclaim gates. owned/size/live/width are configurable. */
+function reclaimDb({ owned = true, size = 1e9, live = 1000, width = 100, failOn = null } = {}) {
+  const queries = [];
+  return {
+    queries,
+    async query(sql, params) {
+      queries.push({ sql, params });
+      if (failOn && sql.includes(failOn)) throw new Error('boom: ' + failOn);
+      if (sql.includes('relowner')) return { rows: [{ owned }] };
+      if (sql.includes('pg_relation_size')) return { rows: [{ size_bytes: size, live, width }] };
+      return { rows: [] };
+    },
+    index(needle) { return queries.findIndex(q => q.sql.includes(needle)); },
+    count(needle) { return queries.filter(q => q.sql.includes(needle)).length; },
+  };
+}
+const rcfg = (extra = {}) => ({ reclaim: { now: QUIET, state: { lastRunAt: 0 }, ...extra } });
+
+test('reclaim: skipped with a reason when the table is not owned', async () => {
+  const db = reclaimDb({ owned: false });
+  const r = await reclaim(db, {}, rcfg());
+  assert.strictEqual(r.ran, false);
+  assert.match(r.reason, /not owned/);
+  assert.strictEqual(db.count('VACUUM'), 0, 'no VACUUM may be issued without ownership');
+  assert.strictEqual(db.count('ALTER TABLE'), 0);
+});
+
+test('reclaim: sets lock_timeout before VACUUM FULL so it aborts, never queues', async () => {
+  const db = reclaimDb();
+  const r = await reclaim(db, {}, rcfg());
+  assert.strictEqual(r.ran, true);
+  const lt = db.index('lock_timeout'), vf = db.index('VACUUM FULL dns_records');
+  assert.ok(lt >= 0 && vf > lt, 'lock_timeout must be set before VACUUM FULL');
+  assert.deepStrictEqual(db.queries[lt].params, ['5000ms']);
+});
+
+test('reclaim: skipped when the bloat threshold is not met', async () => {
+  // 1000 live rows x 128 bytes in a 1 GB file is ~100% dead: reclaim. 8M rows is a dense table: skip.
+  const dense = reclaimDb({ live: 8e6, width: 100 });
+  const r = await reclaim(dense, {}, rcfg());
+  assert.deepStrictEqual(r, { ran: false, reason: 'bloat threshold not met' });
+  assert.strictEqual(dense.count('VACUUM'), 0);
+  const small = reclaimDb({ size: 1024 * 1024, live: 1 });
+  assert.strictEqual((await reclaim(small, {}, rcfg())).ran, false, 'a tiny table is never rewritten');
+});
+
+test('reclaim: sets an explicit fillfactor so the HOT update rate survives', async () => {
+  const db = reclaimDb();
+  await reclaim(db, {}, rcfg());
+  const ff = db.index('fillfactor'), vf = db.index('VACUUM FULL');
+  assert.ok(ff >= 0 && ff < vf, 'fillfactor must be set before the rewrite so the repack honours it');
+  assert.match(db.queries[ff].sql, /fillfactor = 90\)/);
+});
+
+test('reclaim: a reclaim failure is logged and does not mask the prune result', async () => {
+  const db = reclaimDb({ failOn: 'VACUUM FULL' });
+  const r = await reclaim(db, {}, rcfg());
+  assert.strictEqual(r.ran, false);
+  assert.match(r.reason, /^failed: boom/);
+  // and through the tick: the prune stages still report ok and the tick resolves
+  const t = await retentionTick(db, {}, { reclaim: rcfg().reclaim });
+  assert.strictEqual(t.stages.filter(s => s.name !== 'reclaim').every(s => s.ok), true);
+  assert.strictEqual(t.reclaim.ran, false);
+});
+
+test('reclaim: outside the quiet window or inside the min interval does nothing', async () => {
+  const a = reclaimDb();
+  assert.strictEqual((await reclaim(a, {}, rcfg({ now: NOON }))).reason, 'outside quiet window');
+  assert.strictEqual(a.queries.length, 0, 'no query at all outside the window');
+  const b = reclaimDb();
+  const state = { lastRunAt: QUIET.getTime() - 3600 * 1000 };
+  assert.strictEqual((await reclaim(b, {}, rcfg({ state }))).reason, 'ran recently');
+  assert.strictEqual(b.queries.length, 0);
+  const c = reclaimDb();
+  const st = { lastRunAt: 0 };
+  await reclaim(c, {}, rcfg({ state: st }));
+  assert.strictEqual(st.lastRunAt, QUIET.getTime(), 'a successful run records itself');
+});
+
+test('reclaim: uses one checked-out client for SET and VACUUM, and releases it', async () => {
+  const pooled = reclaimDb(), client = reclaimDb();
+  let released = 0;
+  client.release = () => { released++; };
+  pooled.connect = async () => client;
+  await reclaim(pooled, {}, rcfg());
+  assert.strictEqual(client.count('VACUUM FULL'), 1, 'VACUUM must run on the checked-out client');
+  assert.strictEqual(pooled.count('VACUUM'), 0);
+  assert.ok(client.index('lock_timeout') < client.index('VACUUM FULL'));
+  assert.strictEqual(released, 1);
+});
+
+/** Stage-aware fake for the tick: answers settings, counts and deletes. */
+function tickDb() {
+  const queries = [];
+  return {
+    queries,
+    async query(sql, params) {
+      queries.push({ sql, params });
+      if (sql.includes('app_settings')) return { rows: [{ value: '90' }] };
+      return { rows: [] };
+    },
+  };
+}
+/** First-appearance order of the stage markers in the recorded SQL. */
+function stageOrder(db) {
+  const marks = ['dhcp_events', 'dhcp_scope_history', 'lease_history', 'FROM dns_zones z', 'relowner'];
+  const seen = [];
+  for (const q of db.queries) for (const m of marks) if (q.sql.includes(m) && !seen.includes(m) && !q.sql.includes('app_settings')) seen.push(m);
+  return seen;
+}
+
+test('retentionTick: runs the stages in order, time-based tables then dns_records then reclaim', async () => {
+  const db = tickDb();
+  const r = await retentionTick(db, {}, { reclaim: rcfg().reclaim });
+  assert.deepStrictEqual(r.stages.map(s => s.name), ['dhcp_events', 'dhcp_scope_history', 'lease_history', 'dns_records', 'reclaim']);
+  assert.deepStrictEqual(stageOrder(db), ['dhcp_events', 'dhcp_scope_history', 'lease_history', 'FROM dns_zones z', 'relowner']);
+  assert.deepStrictEqual(POLICIES.map(p => p.table), r.stages.slice(0, 3).map(s => s.name), 'one pruneByAge per POLICIES entry, in order');
+});
+
+test('retentionTick: a stage that rejects does not stop the later stages', async () => {
+  const db = tickDb();
+  // maxZoneFraction 0 is rejected by pruneDnsRecords only; pruneByAge ignores it.
+  const r = await retentionTick(db, {}, { maxZoneFraction: 0, reclaim: rcfg().reclaim });
+  const dns = r.stages.find(s => s.name === 'dns_records');
+  assert.strictEqual(dns.ok, false);
+  assert.match(dns.error, /maxZoneFraction/);
+  assert.strictEqual(r.stages.find(s => s.name === 'reclaim').ok, true, 'reclaim still ran after the dns stage rejected');
+  assert.ok(db.queries.some(q => q.sql.includes('relowner')));
+  // and a bad batchSize rejects every prune stage, yet the tick resolves and reclaim still runs
+  const db2 = tickDb();
+  const r2 = await retentionTick(db2, {}, { batchSize: NaN, reclaim: rcfg().reclaim });
+  assert.deepStrictEqual(r2.stages.map(s => s.ok), [false, false, false, false, true]);
+  assert.ok(db2.queries.some(q => q.sql.includes('relowner')));
+});
+
+test('retentionTick: isShuttingDown is threaded through and checked between stages', async () => {
+  const db = tickDb();
+  let down = false;
+  db.query = ((orig) => async (sql, p) => { const r = await orig(sql, p); if (sql.includes('app_settings')) down = true; return r; })(db.query);
+  const r = await retentionTick(db, {}, { isShuttingDown: () => down, reclaim: rcfg().reclaim });
+  assert.strictEqual(r.stages.every(s => !s.ok && s.error === 'shutting down'), true);
+  assert.strictEqual(db.queries.filter(q => !q.sql.includes('app_settings')).length, 0, 'no work after shutdown begins');
+});
+
+test('retentionTick: retention_days 0 keeps everything, DNS included', async () => {
+  const db = tickDb();
+  db.query = async (sql, p) => { db.queries.push({ sql, params: p }); return { rows: sql.includes('app_settings') ? [{ value: '0' }] : [] }; };
+  await retentionTick(db, {}, { reclaim: rcfg({ now: NOON }).reclaim });
+  assert.strictEqual(db.queries.filter(q => /DELETE|FROM dns_zones/.test(q.sql)).length, 0);
+});
+
+test('retentionTick: default constants are valid for the prune functions', async () => {
+  const db = tickDb();
+  const r = await retentionTick(db, {}, { reclaim: rcfg({ now: NOON }).reclaim });
+  assert.ok(r.stages.every(s => s.ok || s.name === 'reclaim'), 'shipped defaults must not trip the argument validation');
+});
+
+// ---------------------------------------------------------------------------
+// The one real-database test. Gated like tests/dnsSync.test.js.
+// ---------------------------------------------------------------------------
+const DB_NAME = process.env.DDI_TEST_DB || '';
+
+test('dns prune (real SQL): a zone whose records_collected_at is NULL has nothing deleted', async (t) => {
+  if (!DB_NAME) { t.skip('set DDI_TEST_DB to a scratch database'); return; }
+  const { Client } = require('pg');
+  const c = new Client({ host: process.env.PGHOST || '/var/run/postgresql', database: DB_NAME });
+  await c.connect();
+  const schema = `ret_t_${process.pid}`;
+  try {
+    // Private schema so this cannot collide with tables other DB-gated tests create.
+    await c.query(`CREATE SCHEMA ${schema}`);
+    await c.query(`SET search_path TO ${schema}`);
+    await c.query(`CREATE TABLE dns_zones (id SERIAL PRIMARY KEY, zone_name TEXT, zone_type TEXT,
+      is_reverse BOOLEAN DEFAULT FALSE, is_auto_created BOOLEAN DEFAULT FALSE, records_collected_at TIMESTAMPTZ)`);
+    await c.query(`CREATE TABLE dns_records (id BIGSERIAL PRIMARY KEY, zone_id INT NOT NULL REFERENCES dns_zones(id),
+      hostname TEXT, last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    // zone 1: never stamped (NULL). zone 2: stamped now: the control that proves the predicate CAN delete.
+    await c.query(`INSERT INTO dns_zones (zone_name, zone_type, records_collected_at) VALUES ('never.test','Primary',NULL), ('stamped.test','Primary',NOW())`);
+    await c.query(`INSERT INTO dns_records (zone_id, hostname, last_seen)
+      SELECT 1, 'h' || g, NOW() - make_interval(days => 60) FROM generate_series(1,5) g
+      UNION ALL SELECT 2, 'old' || g, NOW() - make_interval(days => 60) FROM generate_series(1,2) g
+      UNION ALL SELECT 2, 'fresh' || g, NOW() FROM generate_series(1,5) g`);
+    const out = await pruneDnsRecords(c, 7, { batchSize: 100, maxPerTick: 1000, isShuttingDown: () => false });
+    const left = async (z) => Number((await c.query('SELECT COUNT(*) FROM dns_records WHERE zone_id = $1', [z])).rows[0].count);
+    assert.strictEqual(await left(1), 5, 'a NULL records_collected_at must delete nothing');
+    assert.strictEqual(await left(2), 5, 'control: the stamped zone lost exactly its two old rows');
+    assert.strictEqual(out.deleted, 2);
+  } finally {
+    await c.query('SET search_path TO public').catch(() => {});
+    await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await c.end();
+  }
 });
