@@ -1,6 +1,10 @@
 # DDIVault data retention — design
 
-**Date:** 2026-12-29 · **Status:** awaiting approval · **Size:** project
+**Date:** 2026-12-29 · **Status:** awaiting approval · **Size:** project · **Revision 2**
+
+> **Revision 2** incorporates the builder check: four further decisions from Amrin (D8-D11), six
+> calls of my own, and **one correction to revision 1** (§5.9 — removing the schema dedupe outright
+> would have broken upgrades of older installs).
 
 ---
 
@@ -174,11 +178,28 @@ schema have been wrong repeatedly.
   defaults for one number (code says 30, every installer writes 90) and its UI renders a client-side
   `process.env` that is always undefined, so it tells every operator "90 days" by coincidence.
 - Read it through a settings cache in the collector, refreshed on a timer, mirroring SpanVault.
-- **Floor it where it is used** (C8): `Math.max(FLOOR, settingInt('retention_days', 90))`. A
-  malformed or hand-edited value falls back to the default, and `0` means keep forever as an
-  explicit branch, not a sentinel baked into the SQL.
+- **Floor it where it is used** (C8), and use a **per-table floor** — one number is not safe for
+  all three. `Math.max(FLOOR[table], settingInt('retention_days', 90))`. A malformed or hand-edited
+  value falls back to the default.
+  - `dhcp_events` → **floor 30 days.** It cannot go below ~8 under any circumstances: Windows DHCP
+    logs are seven day-named files (`collector/dhcpReader.js:89-93`) re-read in full after any
+    restart, and dedupe is `ON CONFLICT DO NOTHING` *against `dhcp_events` itself*
+    (`collector/writers.js:379-390`). Deleting a row still present in the log makes the next poll
+    re-insert it as `isNew`, which re-appends to `lease_history` (no unique constraint, `isNew`-gated
+    after a past 37%-duplicate incident) and re-runs the 1020/2019 alert bookkeeping — retention and
+    the reader would churn against each other indefinitely. 30 is comfortable headroom.
+  - `dhcp_scope_history` → **floor 90 days.** `collector/forecastEngine.js:139-145` reads exactly 30
+    days of it, `buildBaselines` requires a ≥7-day span (`collector/anomalyDetector.js:775-790`), and
+    `/api/dashboard/lease-trend` offers up to 90 (`api/server.js:5735`). A floor below 90 silently
+    degrades the forecast engine — the §5.10 failure mode one level down.
+  - `lease_history` → **floor 30 days.**
+- **`retention_days = 0` means keep forever, for all four policies including the DNS mirror-prune**
+  (decision D9). An explicit branch, never a sentinel baked into the SQL. This is the single
+  discoverable off switch: the number an operator already understands governs everything, which is
+  what lets the Settings help text honestly say "automatically".
 - `dns_records` gets an internal grace constant, not a Settings field. Minimum 3 sync cycles;
-  **7 days** is the value to ship. It is a correctness parameter, not a customer preference.
+  **7 days** is the value to ship. It is a correctness parameter, not a customer preference — but it
+  is still subject to the `0` off switch above, so an operator who asks to keep everything gets it.
 
 ### 5.3 The `dns_records` predicate
 
@@ -192,6 +213,18 @@ Delete row `r` in zone `z` only when **all** hold:
    sharing `r.zone_id`.
 3. **Zone currently collected** — `hw(z) > now() - 24h`. Refuses to prune a zone whose collection is
    broken right now. Not required for correctness; it is the conservative belt.
+
+   **This does not exempt the BIND/PowerDNS path, despite appearances.** The builder check raised
+   that a serial-gated zone's high-water mark freezes (C1), so clause 3 would only ever let the
+   prune fire in the 24 h after a serial bump. That is the correct behaviour, not a gap: **an
+   unchanged SOA serial is the DNS protocol asserting the zone's contents are unchanged**, so no
+   record was removed and there are no new orphans to collect. Orphans appear only when the serial
+   bumps, which is exactly when clause 3 opens. Orphans stranded from an earlier bump simply wait
+   for the next one — rows leak rather than vanish, which is the direction this design always errs.
+
+   ⛔ **Consequent hard requirement:** the tick cadence must be *well under* 24 h, or clause 3
+   becomes a lottery. Use **12 h** (matching SpanVault), which guarantees two chances inside every
+   24 h window. This is not a free choice for the builder.
 4. **Per-zone cap** — refuse and log for any zone where the delete would remove more than a set
    fraction of that zone's rows in one run. This is what converts "the reasoning was wrong" into a
    log line instead of an outage. Tune the fraction from real numbers: the large zones on the
@@ -209,10 +242,23 @@ Use a parameterised `make_interval(days => $1)`, never a concatenated `INTERVAL`
    `writeDhcpEvents` already does with `rowCount`, and stamp `records_collected_at` **only when
    stored == attempted**.
 
-That single condition turns the column from "we tried" into proof of complete enumeration. Once it
-is populated, the predicate's clause 2 can migrate to `r.last_seen < z.records_collected_at - epsilon`,
-which is strictly stronger. Ship both: the high-water mark works from day one on existing data,
-while `records_collected_at` only becomes meaningful after the first successful cycle post-deploy.
+4. **A zone that verifiably enumerated to ZERO records must also stamp it.** The stamp site sits
+   inside the block gated on `records && records.length` (`writers.js:495-507`), so a zone whose
+   records were all genuinely deleted at the server would never be stamped — and clause 3's
+   `hw(z) > now() - 24h` would then freeze its orphans permanently. The stamp must move outside that
+   gate, conditional on a *successful read* rather than a non-empty result. Note `writers.js:651`
+   currently makes a genuinely-empty zone indistinguishable from an unread one, so this requires
+   carrying the read outcome explicitly rather than inferring it from list length.
+
+That single condition turns the column from "we tried" into proof of complete enumeration.
+
+**What this release ships (clarifying "ship both"):** the predicate reads the **high-water mark
+only**. `records_collected_at` is added, stamped and left to populate; nothing reads it yet. It
+cannot be read in this release anyway — it is NULL for every existing row until each zone's first
+successful post-deploy cycle, so a predicate depending on it would either no-op or need a NULL
+fallback that doubles the test matrix for no gain. Migrating clause 2 to
+`r.last_seen < z.records_collected_at - epsilon`, which is strictly stronger, is a follow-up once the
+column is known to be populating correctly in the field.
 
 ### 5.5 First run and throttling (decision D4)
 
@@ -229,7 +275,17 @@ collector immediately re-creates.
 ### 5.6 Space reclamation (decision D5 — Amrin's call, against my recommendation)
 
 I advised doing the rewrite as a separate supervised operation and recorded that advice; Amrin chose
-to build it into the job. Building it as directed, with these mitigations, all of which are required:
+to build it into the job (D5), then **scoped it to `dns_records` only** once the builder check
+surfaced what it would mean elsewhere (D8).
+
+⛔ **The in-job reclaim applies to `dns_records` and to no other table.** `dhcp_events` is 879 MB and
+will be ~41% dead after the first prune, but a `VACUUM FULL` there takes `ACCESS EXCLUSIVE` on the
+suite's largest and hottest write target for far longer than on a 333 MB table — a different risk
+profile from the one these mitigations were written for. `dhcp_events`, `dhcp_scope_history` and
+`lease_history` keep their dead space for Postgres to reuse internally; recovering their disk is a
+separate supervised operation if and when it is wanted.
+
+Mitigations, all required:
 
 - `SET lock_timeout` before the statement so it **aborts rather than queues**. A `VACUUM FULL`
   waiting behind one long-running query blocks every new reader on that table — this is the whole
@@ -242,6 +298,12 @@ to build it into the job. Building it as directed, with these mitigations, all o
 - Treat failure as non-fatal and log it: the reclaim must never mask whether the prune itself ran.
 - Wrap the whole tick in one `try/catch` that logs and returns, so retention can never kill the
   collector.
+- ⛔ **Self-check table ownership and no-op if absent.** `VACUUM FULL` and
+  `ALTER TABLE … SET (fillfactor)` both require ownership, and
+  `installer/Update-DDIVault.ps1:1273-1327` reassigns public objects to `ddivault_user` **only when
+  `POSTGRES_PASSWORD` is found**, warning and skipping otherwise. Ownership is therefore a
+  conditional property of a given install, not a guarantee. Detect it, skip the reclaim with one log
+  line if missing, and never let that failure mask whether the prune itself ran.
 
 ### 5.7 Reports (decision D7)
 
@@ -255,6 +317,18 @@ record, so a genuinely abandoned record still present in the zone is refreshed e
 `last_seen` is always "now" — the column could never measure what its name claims, even in
 principle.
 
+⛔ **A plain count is not enough — thread a not-available state** (decision D10). `detectStaleRecords`
+(`collector/dnsMonitor.js:492-570`) reads only `is_reverse = FALSE` zones, only over PowerShell, and
+**deliberately leaves the prior snapshot untouched on a read failure**. So "no `dns_stale_records`
+rows for this zone" means any of: genuinely zero stale, never successfully read, a reverse zone, or a
+BIND/PowerDNS/`generic` server where WinRM was never going to apply. A straight count renders all
+four as `0` — a confidently wrong answer, and this design's own anti-goal.
+
+Render a not-available marker (em-dash) rather than `0` wherever the feed has no coverage for that
+zone. This is not a two-line repoint: it has to pass through `reportDnsZones`'s column definitions,
+the CSV and PDF renderers (`api/reports.js:1881-1912`), the summary KPI at `:677`, and the
+drill-down fact at `:1848`. Budget roughly a day for it, not an hour.
+
 ### 5.8 Observability
 
 No retention job in the suite writes an audit row or exposes a count through an API; all three log
@@ -264,15 +338,33 @@ scope for this change but should be noted as a gap.
 
 ### 5.9 Incidental fixes to fold in
 
-- **Remove the no-op dedupe at `scripts/schema.sql:207-212`.** It runs an unconditional
-  `DELETE … WHERE id NOT IN (SELECT DISTINCT ON …)` on **every** schema apply. The unique constraint
-  makes those duplicates impossible, so it is a functional no-op that costs a full sequential scan
-  plus a `NOT IN` over ~300k rows at every install and upgrade. Its comment claims it keeps "only
-  the latest `last_seen`", which it never did and structurally cannot.
+- ⛔ **CORRECTED in revision 2 — relocate, do NOT remove, the dedupe at `scripts/schema.sql:207-212`.**
+  Revision 1 said to delete it outright. **That was wrong and would have broken upgrades of older
+  installs.** On any install predating the `dns_records_unique` constraint, that `DELETE` is exactly
+  what lets the following `ADD CONSTRAINT` succeed; removing it can abort the entire `schema.sql`,
+  which runs under `-v ON_ERROR_STOP=1 --single-transaction`
+  (`installer/Update-DDIVault.ps1:1359`). This is the same fresh-install ordering class that has bitten
+  this suite twice before. **Move it inside the constraint-missing `DO` block** instead: upgrades of
+  current installs skip the sequential scan entirely, and older installs still get the dedupe they
+  need before the constraint is added. Its comment should also be corrected — it claims to keep "only
+  the latest `last_seen`", which it never did and structurally cannot, since the key it dedupes on
+  includes `record_data`.
 - **TTL has never been stored on the batched Windows path.** `powershellRunner.js:666` emits `TTL=`
   while `writers.js:504` reads `rec.TimeToLive`; all 298,922 rows have `ttl IS NULL`. One-line fix,
   include it.
-- **Correct the Settings help text** if the final scope differs from "DHCP events and scan history".
+- **Rewrite the Settings help text to name exactly what it governs** (decision D11). The current copy
+  says "DHCP events and scan history older than this are cleaned up automatically", but the literal
+  IPAM scan history (`ipam_scan_jobs`, `ipam_addresses`) is **not** in scope, nor are `anomaly_events`,
+  `server_health_history`, `dns_query_stats`, `report_run_history` or `audit_log` (SpanVault retains
+  that last one under its own `retention_audit_days`). The text must promise only the four tables this
+  change actually bounds. Those remaining tables are a measured follow-up, deliberately not scope creep
+  into an already large change.
+- **Fix `DELETE /api/dns/records` to treat "not found at the server" as success** rather than a 500
+  (`api/server.js:4214-4222`, and `api/v1.js:265-267` which returns 502 identically). §1 names this as
+  the reason orphans are unreachable; leaving it open means an operator deleting an already-gone record
+  still gets an error and then waits out the grace window. Small and well-bounded, but it **is** a
+  behaviour change on a versioned API — it must appear in the release notes. *(My call, flagged for
+  correction.)*
 
 ### 5.10 Known gap this change does NOT close
 
@@ -287,8 +379,8 @@ in this change's scope** (Amrin chose the two-table-plus-reports option without 
 
 ## 6. What is left to the builder
 
-- The exact batch size and per-tick ceiling, and the tick cadence. SpanVault uses 90 s after startup
-  then every 12 h; justify any deviation.
+- The exact batch size and per-tick ceiling. **The cadence is fixed at 12 h** (90 s after startup,
+  then every 12 h) and is no longer a free choice — see §5.3 clause 3.
 - The per-zone cap fraction (§5.3 clause 4) and the bloat threshold for §5.6, both from measured
   numbers rather than round guesses.
 - The timestamp columns on `dhcp_scope_history` and `lease_history` — introspect, do not guess.
@@ -303,3 +395,43 @@ in this change's scope** (Amrin chose the two-table-plus-reports option without 
 - Note in the release notes that `GET /api/v1/dns/records` is a versioned, API-key contract whose
   `total` steps down roughly 15x in one release. It never returned `last_seen`, so no external caller
   can currently distinguish live from orphan.
+
+---
+
+## 7. Decision log
+
+Every decision Amrin made explicitly, in the order taken. Anything not listed here is my call and is
+marked as such in the text.
+
+| # | Decision | Where it lands |
+|---|---|---|
+| D1 | Scope: all four tables under one mechanism | §5.1 |
+| D2 | `dns_records` mirrors the live zones (not age-pruned, not moved to history) | §4, §5.3 |
+| D3 | `retention_days` keeps its meaning; the DNS grace is internal, not a Settings field | §5.2 |
+| D4 | First run is chunked, automatic and throttled | §5.5 |
+| D5 | Space reclamation built into the job — **made against my recommendation** | §5.6 |
+| D6 | Close the residual hole now (`records_collected_at`) rather than tolerate it | §5.4 |
+| D7 | Repoint the "Stale 90d+" columns at `dns_stale_records` | §5.7 |
+| D8 | In-job reclaim is scoped to `dns_records` only | §5.6 |
+| D9 | `retention_days = 0` disables all four policies, DNS included | §5.2 |
+| D10 | Thread a not-available state through the stale column rather than render `0` | §5.7 |
+| D11 | Keep four tables; rewrite the Settings help text honestly | §5.9 |
+
+### Calls I made, for checking while you read
+
+1. **Per-table floors** — `dhcp_events` 30 d, `dhcp_scope_history` 90 d, `lease_history` 30 d (§5.2).
+   Driven by the DHCP log-tail re-insert loop and the forecast engine's 30-day read.
+2. **Clause 3 does not exempt the protocol path** (§5.3) — an unchanged SOA serial means no orphans
+   were created, so there is nothing to prune; and the cadence is therefore fixed at 12 h.
+3. **A verified-empty zone must stamp `records_collected_at`** (§5.4), or its orphans freeze forever.
+4. **The predicate ships high-water-only**; `records_collected_at` is stamped but not read yet (§5.4).
+5. **The reclaim self-checks table ownership and no-ops without it** (§5.6), because the installer
+   only reassigns ownership when `POSTGRES_PASSWORD` is present.
+6. **Include the `DELETE /api/dns/records` not-found fix** (§5.9) — small, but a behaviour change on a
+   versioned API, so arguably yours rather than mine.
+
+### Still unmeasured
+
+`dhcp_scope_history` and `lease_history` row counts and age distributions (§5.1). The VPN was down
+when revision 2 was written. Measure before implementing — the 90-day floor for `dhcp_scope_history`
+is reasoned from code, not from its data.
