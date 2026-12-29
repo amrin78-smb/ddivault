@@ -549,6 +549,7 @@ async function detectStaleRecords(db, ps, servers, serverAuth) {
       catch (e) { log(`[Stale] ${ip}/${z.zone_name} clear failed: ${e.message}`); continue; }
 
       const now = Date.now();
+      let insertFailed = false;
       for (const rec of records) {
         const iso = parsePsDate(rec.TimeStamp);
         let daysStale = null;
@@ -560,8 +561,19 @@ async function detectStaleRecords(db, ps, servers, serverAuth) {
           `INSERT INTO dns_stale_records (zone_id, hostname, record_type, record_data, last_updated, days_stale, detected_at)
            VALUES ($1,$2,$3,NULL,$4,$5,NOW())`,
           [z.id, rec.HostName || null, rec.RecordType || null, iso, daysStale]
-        ).catch(e => log(`[Stale] ${ip}/${z.zone_name} insert failed: ${e.message}`));
+        ).catch(e => { insertFailed = true; log(`[Stale] ${ip}/${z.zone_name} insert failed: ${e.message}`); });
         total++;
+      }
+
+      // Coverage proof, written ONLY here: the zone was read AND its snapshot was
+      // cleared and fully re-written. A zone read with zero stale records and a zone
+      // never read both have zero dns_stale_records rows, so this stamp is the only
+      // thing that lets the report say "not available" rather than "0 stale". Never on
+      // the failed-read path above, and not after a partial snapshot write. Keyed on
+      // zone_id: one zone name exists as several dns_zones rows, one per server.
+      if (!insertFailed) {
+        await db.query(`UPDATE dns_zones SET stale_checked_at = NOW() WHERE id = $1`, [z.id])
+          .catch(e => log(`[Stale] ${ip}/${z.zone_name} coverage stamp failed: ${e.message}`));
       }
     }
   }

@@ -256,6 +256,51 @@ test('stale: records from a readable zone are inserted', async () => {
   assert.strictEqual(db.count('INSERT INTO dns_stale_records'), 2);
 });
 
+// ⛔ stale_checked_at is the COVERAGE PROOF the stale report depends on: a zone the feed
+// read with zero stale records and a zone it never read both have zero snapshot rows, so
+// only this stamp lets the report say "not available" instead of "0 stale". It is keyed on
+// zone_id (one zone name exists as several dns_zones rows, one per server).
+function staleDb(zoneRows) {
+  const db = fakeDb();
+  db.query = (sql, params) => {
+    db.queries.push({ sql, params });
+    if (sql.includes('FROM dns_zones WHERE server_id')) return Promise.resolve({ rows: zoneRows });
+    return Promise.resolve({ rows: [] });
+  };
+  return db;
+}
+const stampsOf = (db) => db.queries.filter(q => q.sql.includes('stale_checked_at'));
+
+test('stale: a readable zone stamps stale_checked_at (even with zero stale records)', async () => {
+  const db = staleDb(zonesOf('empty.example', 'full.example'));
+  await dm.detectStaleRecords(db, fakePs({ stale: {
+    'empty.example': { ok: true, Records: [] },
+    'full.example': { ok: true, Records: [{ HostName: 'h', RecordType: 'A', TimeStamp: null }] },
+  } }), [SERVER], () => AUTH);
+  const stamps = stampsOf(db);
+  assert.strictEqual(stamps.length, 2, 'both readable zones are stamped');
+  assert.match(stamps[0].sql, /UPDATE dns_zones SET stale_checked_at\s*=\s*NOW\(\)\s+WHERE id\s*=\s*\$1/);
+  assert.deepStrictEqual(stamps.map(q => q.params), [[1], [2]], 'keyed on zone_id');
+});
+
+test('stale: an unreadable zone does NOT stamp stale_checked_at', async () => {
+  const db = staleDb(zonesOf('empty.example', 'broken.example', 'missing.example'));
+  await dm.detectStaleRecords(db, fakePs({ stale: {
+    'empty.example': { ok: true, Records: [] },
+    'broken.example': { ok: false, error: 'access denied' },
+    // missing.example: absent from the batch result entirely
+  } }), [SERVER], () => AUTH);
+  const stamps = stampsOf(db);
+  assert.strictEqual(stamps.length, 1, 'only the readable zone is stamped');
+  assert.deepStrictEqual(stamps[0].params, [1], 'zone_id 1 (readable), never 2 or 3');
+});
+
+test('stale: a whole-batch failure stamps nothing', async () => {
+  const db = staleDb(zonesOf('a.example', 'b.example'));
+  await dm.detectStaleRecords(db, fakePs({ stale: new Error('winrm down') }), [SERVER], () => AUTH);
+  assert.strictEqual(stampsOf(db).length, 0);
+});
+
 
 // ════════════════════════════════════════════════════════════════════════════
 // 5. Protocol SOA — the pass that leaves WinRM entirely
