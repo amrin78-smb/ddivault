@@ -269,7 +269,9 @@ function staleDb(zoneRows) {
   };
   return db;
 }
-const stampsOf = (db) => db.queries.filter(q => q.sql.includes('stale_checked_at'));
+const stampsOf = (db) => db.queries.filter(q => q.sql.includes('stale_checked_at') && !/=\s*NULL/.test(q.sql));
+const clearsOf = (db) => db.queries.filter(q => /stale_checked_at\s*=\s*NULL/.test(q.sql));
+const idx = (db, re) => db.queries.findIndex(q => re.test(q.sql));
 
 test('stale: a readable zone stamps stale_checked_at (even with zero stale records)', async () => {
   const db = staleDb(zonesOf('empty.example', 'full.example'));
@@ -293,6 +295,42 @@ test('stale: an unreadable zone does NOT stamp stale_checked_at', async () => {
   const stamps = stampsOf(db);
   assert.strictEqual(stamps.length, 1, 'only the readable zone is stamped');
   assert.deepStrictEqual(stamps[0].params, [1], 'zone_id 1 (readable), never 2 or 3');
+});
+
+test('stale: the stamp is cleared BEFORE the DELETE of a zone being rewritten', async () => {
+  const db = staleDb(zonesOf('a.example'));
+  await dm.detectStaleRecords(db, fakePs({ stale: {
+    'a.example': { ok: true, Records: [{ HostName: 'h', RecordType: 'A', TimeStamp: null }] },
+  } }), [SERVER], () => AUTH);
+  const clear = idx(db, /stale_checked_at\s*=\s*NULL/);
+  const del = idx(db, /DELETE FROM dns_stale_records/);
+  assert.ok(clear >= 0, 'a clear statement must be issued');
+  assert.ok(del >= 0, 'the snapshot DELETE must be issued');
+  assert.ok(clear < del, 'stamp must be cleared before the DELETE, so a mid-rewrite read is not-available');
+  assert.deepStrictEqual(clearsOf(db)[0].params, [1], 'clear is keyed on zone_id');
+});
+
+test('stale: after a failed insert the zone ends with a NULL stamp, not its old one', async () => {
+  const db = staleDb(zonesOf('a.example'));
+  const base = db.query;
+  db.query = (sql, params) => sql.includes('INSERT INTO dns_stale_records')
+    ? (db.queries.push({ sql, params }), Promise.reject(new Error('disk full')))
+    : base(sql, params);
+  await dm.detectStaleRecords(db, fakePs({ stale: {
+    'a.example': { ok: true, Records: [{ HostName: 'h', RecordType: 'A', TimeStamp: null }] },
+  } }), [SERVER], () => AUTH);
+  assert.strictEqual(clearsOf(db).length, 1, 'the stamp was cleared');
+  assert.strictEqual(stampsOf(db).length, 0, 'and never re-stamped after a partial write');
+});
+
+test('stale: a fully successful rewrite ends stamped, after the last insert', async () => {
+  const db = staleDb(zonesOf('a.example'));
+  await dm.detectStaleRecords(db, fakePs({ stale: {
+    'a.example': { ok: true, Records: [{ HostName: 'h', RecordType: 'A', TimeStamp: null }] },
+  } }), [SERVER], () => AUTH);
+  const last = db.queries.length - 1;
+  assert.match(db.queries[last].sql, /UPDATE dns_zones SET stale_checked_at\s*=\s*NOW\(\)/, 'final statement is the re-stamp');
+  assert.ok(idx(db, /INSERT INTO dns_stale_records/) < last, 'stamp follows the inserts');
 });
 
 test('stale: a whole-batch failure stamps nothing', async () => {

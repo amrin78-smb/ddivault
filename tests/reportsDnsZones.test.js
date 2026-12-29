@@ -48,6 +48,9 @@ test('dns-zones: stale comes from dns_stale_records, not dns_records.last_seen',
   assert.ok(!/last_seen\s*<\s*NOW\(\)\s*-\s*INTERVAL\s*'90 days'/.test(sql), 'must not measure last_seen age');
   assert.ok(sql.includes('stale_checked_at'), 'query must select the coverage stamp');
   assert.strictEqual(out.rows[0].stale, 4, 'covered zone shows the feed count');
+  // The horizon lives in SQL, so the fake rows cannot exercise it: pin its text.
+  assert.match(sql, /stale_checked_at > NOW\(\) - INTERVAL '6 hours'/, 'coverage must be stamp NEWER than 6 hours');
+  assert.match(sql, /stale_checked_at IS NOT NULL AND/, 'a NULL stamp must never count as covered');
 });
 
 test('dns-zones: a zone the feed never covered renders as not-available, not 0', async () => {
