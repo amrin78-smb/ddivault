@@ -24,7 +24,7 @@
 - **Tick cadence is fixed at 12 h**, 90 s after startup. Not a free choice — the predicate's 24 h clause needs two chances per window.
 - **Never add `GRANT SELECT ON ALL TABLES`** anywhere in `scripts/*.sql`; `schema.sql:813-815` warns it silently re-widens credential-column exclusions.
 - **No production hostnames, IPs or identifiers** in code, tests, comments or docs.
-- **Version bump + `releaseNotes`** per CLAUDE.md — see the Versioning note in the Execution Handoff; confirm the policy before the first commit.
+- **Versioning: ONE minor bump at the very end, in Task 13.** Task commits 1-12 carry **no** version bump and **no** `releaseNotes` edit. This is a deliberate, Amrin-approved deviation from CLAUDE.md's literal "every commit must include a version bump": intra-feature commits on this branch are not releases, and twelve unshipped versions with twelve sets of notes would make the release notes less truthful, not more. Do not add a bump to any task but 13.
 
 ## Review Focus
 
