@@ -156,6 +156,10 @@ auth.ts
   (internal, not exported: ssoApps(token) — decodes apps[] claim from an already-hub-verified JWT payload, no signature check by design)
   (no weak-fallback-secret pattern found — `secret: process.env.NEXTAUTH_SECRET` has no `|| 'default'`; NETVAULT_DB_PASS falls back to '' not a guessable literal)
 
+reportSort.ts (1.44.0)
+  isNumericColumn(values) — true only if every non-null value is numeric; one not-available cell must not degrade the column to lexical order
+  sortReportRows(rows, key, dir) — sort report rows by a column, nulls last
+
 hubUrl.ts
   getHubUrl() — client-side hub origin from window.location (falls back to NEXT_PUBLIC_NOCVAULT_HUB_URL env when no window)
 
@@ -266,3 +270,14 @@ The one place that answers "is this server being collected", per capability.
 success, and it never moves the overall verdict. ⛔ **Any applicable failure wins**, so a
 `both` server collecting DHCP perfectly and no DNS is `error`, not `ok`. Tested in
 `tests/serverStatus.test.js` (12 cases, both wrong answers pinned).
+
+## collector/ — data retention (1.44.0)
+
+retention.js
+  retentionTick(db) — prune dhcp_events/dhcp_scope_history/lease_history by own timestamp + dns_records by per-zone proof stamps; bounded batches, stops on shutdown
+  POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, reclaim (guarded VACUUM FULL dns_records)
+settings.js
+  getSettingInt(db, key, default) — app_settings int; absent/malformed -> default
+  applyFloor(value, floor) — 0 = keep forever, else max(value, floor)
+dnsRecordDelete.js
+  interpretDeleteResult(...) — classify a WinRM delete: ok / already absent (success, `already_absent:true`) / failure; shared by DELETE /api/dns/records and /api/v1/dns/records/:id

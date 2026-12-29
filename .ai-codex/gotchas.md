@@ -1514,3 +1514,11 @@ version of the injection test asserted there was no `'; Remove-Item` in the comm
 which fails on *correctly* escaped output, because `''; Remove-Item` contains
 `'; Remove-Item`. Parse the single-quoted literals (a doubled quote is the only escape)
 and assert the payload round-trips as exactly one literal.
+
+## Retention (1.44.0)
+
+- **`dns_records.last_seen` is NOT a liveness signal on the BIND/PowerDNS path.** `collector/dns/sync.js:118-121` skips the transfer when the SOA serial is unchanged, so a stable protocol zone's live records are never refreshed. Any `last_seen < now() - interval` rule deletes live records there. Retention uses the per-zone `records_collected_at` / `stale_checked_at` proof stamps instead (`collector/retention.js`).
+- ⛔ **Never index `dns_records.last_seen`.** It is rewritten on every upsert: 70.5M updates, 99.8% of them HOT. An index turns ~340k refreshes a day into non-HOT updates with six index inserts each, to replace a 0.3 s scan on a fully cached table.
+- Before 1.44.0 no DNS record had ever stored a TTL (a collection bug); `ttl` is populated only for records collected since.
+- The `GET /api/v1/dns/records` total can step down sharply (about 15x on the largest installation measured; less where zones are agent-collected, unstamped, stale or capped) when orphans are first pruned. The endpoint never exposed `last_seen`, so external callers could not tell live from orphan.
+- ⛔ **`writeDnsZones` stamps by DEFAULT; agent paths must opt OUT.** `api/ws-server.js` passes `trustRecordCompleteness: false` because an agent payload cannot be verified as a complete zone read, so agent-collected zones are never stamped and never pruned (their orphans keep accruing). Any new `writeDnsZones` call site silently opts IN to authorising deletion unless it passes `trustRecordCompleteness: false` when completeness is unproven.
