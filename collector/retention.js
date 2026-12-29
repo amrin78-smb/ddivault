@@ -60,7 +60,7 @@ function log(msg) { console.log(`[${new Date().toISOString()}] ${msg}`); }
  * loop breaks cleanly; each batch is a short autocommit statement.
  *
  * 0 days = keep forever: no query at all. The policy floor is applied first.
- * Never throws: a failure (including a missing table) is logged and ends only
+ * Throws only on invalid batchSize/maxPerTick (programmer error). Otherwise never throws: a failure (including a missing table) is logged and ends only
  * this table's work.
  *
  * @param {{table:string,column:string,floor:number}} policy
@@ -69,6 +69,15 @@ function log(msg) { console.log(`[${new Date().toISOString()}] ${msg}`); }
  */
 async function pruneByAge(db, policy, days, opts) {
   const { batchSize, maxPerTick, isShuttingDown } = opts;
+  // Fail loudly BEFORE any SQL: an undefined batchSize binds as NULL and
+  // `LIMIT NULL` means NO LIMIT (the whole backlog in one statement), while 0
+  // would spin on no-op `LIMIT 0` deletes. A bad maxPerTick drops the tick ceiling.
+  if (!Number.isFinite(batchSize) || !(batchSize > 0)) {
+    throw new Error(`pruneByAge: batchSize must be a positive finite number (got ${batchSize}); undefined would bind NULL and LIMIT NULL deletes with no limit`);
+  }
+  if (!Number.isFinite(maxPerTick) || !(maxPerTick > 0)) {
+    throw new Error(`pruneByAge: maxPerTick must be a positive finite number (got ${maxPerTick}); without it the per-tick ceiling is lost`);
+  }
   const effective = applyFloor(days, policy.floor);
   const result = { deleted: 0, batches: 0, stopped: false };
   if (effective === 0) return result;
@@ -89,7 +98,7 @@ WHERE id IN (
       const n = r.rowCount || 0;
       result.batches++;
       result.deleted += n;
-      if (n < batchSize) break;
+      if (n === 0 || n < batchSize) break; // n === 0 terminates independently of batchSize
     }
   } catch (e) {
     console.error('[Retention] error:', e.message);

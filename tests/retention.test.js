@@ -226,3 +226,28 @@ test('prune: logs a [Retention] count when rows were deleted', async () => {
   } finally { console.log = origLog; }
   assert.ok(logs.some(l => l.includes('[Retention] purged 4 row(s) from dhcp_events older than 90d')), 'per-table count logged');
 });
+
+test('prune: an invalid batchSize or maxPerTick is refused before any DELETE (LIMIT NULL = no limit)', async () => {
+  for (const bad of [0, undefined, -5, NaN, Infinity]) {
+    const db = dbDeleting([10]);
+    await assert.rejects(
+      pruneByAge(db, EVENTS, 90, { batchSize: bad, maxPerTick: 100, isShuttingDown: () => false }),
+      /batchSize/, `batchSize ${bad} must be refused`);
+    assert.strictEqual(db.queries.filter(q => q.sql.includes('DELETE FROM')).length, 0,
+      `batchSize ${bad}: undefined binds NULL and LIMIT NULL deletes the whole backlog in one statement`);
+  }
+  for (const bad of [0, undefined, -1]) {
+    const db = dbDeleting([10]);
+    await assert.rejects(
+      pruneByAge(db, EVENTS, 90, { batchSize: 10, maxPerTick: bad, isShuttingDown: () => false }),
+      /maxPerTick/, `maxPerTick ${bad} must be refused`);
+    assert.strictEqual(db.queries.filter(q => q.sql.includes('DELETE FROM')).length, 0);
+  }
+});
+
+test('prune: a DELETE reporting rowCount 0 terminates the loop even with large cap and batch', async () => {
+  const db = dbDeleting([0]);
+  const r = await pruneByAge(db, EVENTS, 90, { batchSize: 1e9, maxPerTick: 1e12, isShuttingDown: () => false });
+  assert.strictEqual(deletesOf(db, 'dhcp_events').length, 1, 'one empty batch, then stop');
+  assert.deepStrictEqual(r, { deleted: 0, batches: 1, stopped: false });
+});
