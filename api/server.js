@@ -4675,8 +4675,13 @@ app.post('/api/dns/stale-records/cleanup', requireWrite, async (req, res) => {
       }
       if (!serverData) { failed++; continue; }
 
-      const ok = await psWrite.removeDnsRecord(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
-      if (!ok) { failed++; continue; }
+      // ⛔ The SAME shared decision as DELETE /api/dns/records and api/v1.js: a record
+      // the DNS server no longer has counts as removed. It matters most HERE — stale
+      // records are precisely the ones Windows scavenging has probably already taken,
+      // so treating not-found as a failure reported "deleted: 0, failed: 40" and left
+      // every dns_stale_records row in place for ever.
+      const del = await psWrite.removeDnsRecordOutcome(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
+      if (!del.ok) { failed++; continue; }
 
       deleted++;
       await db.query(

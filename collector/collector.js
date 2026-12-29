@@ -16,7 +16,7 @@ const forecastEngine  = require('./forecastEngine');   // { runForecasts(db) }
 const anomalyDetector = require('./anomalyDetector');   // { detectAnomalies(db), buildBaselines(db) }
 const healthScorer    = require('./healthScorer');      // { scoreSites(db) }
 const deviceClassifier = require('../api/deviceClassifier'); // { classifyDevice(mac,hostname), isMacRandomized(mac) }
-const { retentionTick } = require('./retention');
+const { retentionTick, reclaim } = require('./retention');
 const reportScheduler = require('./reportScheduler'); // { runDueReports(db), deliverSchedule(db,s), computeNextRun(s,from) }
 
 process.on('uncaughtException', (err) => {
@@ -75,6 +75,15 @@ const INTERVAL_REPORTS     = 5 * 60 * 1000; // scheduled report delivery check (
 // Not a free choice: the DNS prune predicate needs a zone's stamp under 24 h old,
 // so the tick must get at least two chances inside every 24 h window.
 const INTERVAL_RETENTION   = 12 * 60 * 60 * 1000;  // 12 hours - data retention prune
+// ⛔ The reclaim gets its OWN timer, and it is NOT derivable from INTERVAL_RETENTION.
+// A 12 h timer lands on exactly two hours of the day - h0 and (h0+12) mod 24, where
+// h0 is the hour the COLLECTOR STARTED - while retention.js gates the reclaim to
+// [01:00, 05:00) local. Those intersect for only 8 of 24 possible start hours, so on
+// roughly two thirds of installs the reclaim returned "outside quiet window" twice a
+// day forever and never reclaimed a byte; every deploy re-rolled h0. An hourly timer
+// is always inside the window at some point. It is cheap (the gates short-circuit
+// before all but one query) and reclaim() self-limits to once per 7 days.
+const INTERVAL_RECLAIM     = 60 * 60 * 1000;       // 1 hour - reclaim gate check
 
 const lastLogEventTime = {};
 
@@ -503,7 +512,7 @@ async function runRetention() {
   }
   _retentionRunning = true;
   try {
-    await retentionTick(db, { log, warn }, {
+    const r = await retentionTick(db, { log, warn }, {
       batchSize: 5000,
       maxPerTick: 500000,
       maxZoneFraction: 0.98,
@@ -511,10 +520,30 @@ async function runRetention() {
       // next query hits a closed pool and the 13 s watchdog exits 1.
       isShuttingDown: () => shuttingDown,
     });
+    // The tick's return value used to be discarded, so a stage that failed was
+    // invisible unless it happened to log on its own. One line per tick.
+    const failed = r.stages.filter(s => !s.ok).map(s => `${s.name} (${s.error})`);
+    log(`[Retention] tick done: ${r.deleted} row(s) deleted${failed.length ? `, failed: ${failed.join(', ')}` : ''}`);
   } catch (e) {
     console.error('[Retention] error:', e.message);
   } finally {
     _retentionRunning = false;
+  }
+}
+
+// The reclaim on its own hourly timer (see INTERVAL_RECLAIM). reclaim() carries its
+// own module-level in-flight guard, so this and retentionTick's reclaim stage cannot
+// overlap; the guard here only keeps the log quiet.
+let _reclaimRunning = false;
+async function runReclaim() {
+  if (_reclaimRunning) return;
+  _reclaimRunning = true;
+  try {
+    await reclaim(db, { log, warn }, { isShuttingDown: () => shuttingDown });
+  } catch (e) {
+    console.error('[Retention] error:', e.message);
+  } finally {
+    _reclaimRunning = false;
   }
 }
 
@@ -567,6 +596,7 @@ async function main() {
   // there would delay the collector reaching "running".
   _once(runRetention, 90 * 1000);
   _every(runRetention, INTERVAL_RETENTION);
+  _every(runReclaim, INTERVAL_RECLAIM);
 
   log('=== DDIVault Collector running ===');
 }

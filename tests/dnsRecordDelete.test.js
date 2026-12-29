@@ -69,3 +69,39 @@ test('delete: a hostile record name cannot reach the match expression', () => {
   const catchPart = sc.slice(sc.indexOf('} catch {'));
   assert.ok(!catchPart.includes('DNS_ERROR_NAME_DOES_NOT_EXIST\''), 'the record name is interpolated only before the catch block');
 });
+
+// ---------------------------------------------------------------------------
+// The CLASS fix: no caller may take the lossy boolean form of the delete
+// ---------------------------------------------------------------------------
+const fs = require('node:fs');
+const path = require('node:path');
+const src = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+
+test('delete: EVERY route that deletes a DNS record reads the outcome, never a boolean', () => {
+  // ⛔ The stale-records cleanup route was missed by the first pass and is the
+  // likeliest call site of all: stale records are exactly the ones Windows
+  // scavenging has probably already removed, so `not_found` -> false -> `failed`
+  // gave an operator "deleted: 0, failed: 40" and a list that never shrank.
+  for (const f of ['api/server.js', 'api/v1.js']) {
+    const t = src(f);
+    const bare = t.match(/removeDnsRecord\s*\(/g) || [];
+    assert.strictEqual(bare.length, 0, `${f} must not call the boolean removeDnsRecord(); use removeDnsRecordOutcome()`);
+    assert.ok(/removeDnsRecordOutcome\s*\(/.test(t), `${f} must call removeDnsRecordOutcome()`);
+  }
+});
+
+test('delete: the boolean wrapper is gone from the runner, so it cannot be picked up again', () => {
+  const t = src('collector/powershellRunner.js');
+  assert.ok(!/async function removeDnsRecord\s*\(/.test(t), 'the lossy boolean wrapper must not exist');
+  assert.ok(/async function removeDnsRecordOutcome\s*\(/.test(t), 'the outcome form is the only one');
+  assert.ok(!/^\s*removeDnsRecord,\s*$/m.test(t), 'and it must not be exported');
+});
+
+test('delete: the stale-records cleanup counts an already-absent record as deleted', () => {
+  const t = src('api/server.js');
+  const route = t.slice(t.indexOf("'/api/dns/stale-records/cleanup'"));
+  const body = route.slice(0, route.indexOf('\n});'));
+  assert.ok(/removeDnsRecordOutcome/.test(body), 'the cleanup route must use the shared outcome helper');
+  assert.ok(/\.ok\b/.test(body), 'and branch on .ok, which is true for both removed and not_found');
+  assert.ok(!/outcome\s*===\s*'removed'/.test(body), 'not-found must not be excluded from success');
+});

@@ -484,13 +484,17 @@ async function writeDnsZones(db, server, data, ctx) {
        ON CONFLICT (server_id, zone_name) DO UPDATE SET
          zone_type=EXCLUDED.zone_type, is_reverse=EXCLUDED.is_reverse,
          is_ds_integrated=EXCLUDED.is_ds_integrated, last_updated=NOW()
-       RETURNING id`,
+       RETURNING id, record_count`,
       [server.id, zone.ZoneName, zone.ZoneType, zone.IsReverseLookupZone===true,
        zone.IsDsIntegrated===true, zone.IsAutoCreated===true]
     );
     zoneCount++;
 
     const zoneDbId = res.rows[0]?.id;
+    // The count from BEFORE this collection: the upsert above does not touch
+    // record_count, so under ON CONFLICT DO UPDATE this RETURNING gives the
+    // pre-existing value (0 on a fresh insert). It is the belt's baseline.
+    const priorCount = Number(res.rows[0]?.record_count) || 0;
     const records = recordsByZone[zone.ZoneName];
     if (zoneDbId && !zone.IsReverseLookupZone && !zone.IsAutoCreated && zone.ZoneType === 'Primary'
         && Array.isArray(records)) {
@@ -522,8 +526,31 @@ async function writeDnsZones(db, server, data, ctx) {
       // Agent-collected servers therefore stay exempt from the DNS prune (orphans accrue —
       // the safe direction) until the protocol grows an explicit assertion. Default is to
       // stamp, so a new call site that forgets the flag is caught in review, not silent.
+      // ⛔ PARTIAL-READ BELT. getDnsRecordsBatch emits Ok=$true with whatever the DNS
+      // server returned, and indexZoneBatch trusts it, so a server that returned a
+      // SUBSET of a zone WITHOUT a terminating error would be written as a complete
+      // enumeration and stamped — and after ~8 days the missing records age past the
+      // 7-day grace and are deleted as orphans. The per-zone delete cap cannot catch
+      // this: the highest real orphan fraction measured on production is 0.889 against
+      // a 0.98 cap, and a 40% partial read puts a big zone around 0.93, still under.
+      // So the belt sits at the STAMP, where "this read was complete" is asserted.
+      //
+      // Deliberately COARSE (a drop to below half), for three reasons: a cliff this
+      // steep is not ordinary churn in a zone of any size; a tighter threshold would
+      // start refusing legitimate bulk decommissions; and the cost of a false positive
+      // is only that orphans survive one more cycle, which is the safe direction.
+      // Three properties that make it safe to ship:
+      //   - a zone with NO prior count (0, NULL, first-ever collection) is never blocked;
+      //   - record_count is written even when the stamp is withheld, so a legitimate
+      //     large deletion becomes the new baseline and self-recovers next cycle;
+      //   - a verified-empty zone (prior 0, read as []) still stamps, so its orphans
+      //     are not immortal.
+      const partialRead = priorCount > 0 && stored * 2 < priorCount;
       const canStamp = !(ctx && ctx.trustRecordCompleteness === false);
-      if (failed === 0 && canStamp) {
+      if (partialRead) {
+        warn(`[DNS] ${ip} zone ${zone.ZoneName}: only ${stored} record(s) read, down from ${priorCount} — treating as a partial read and NOT marking collection complete`);
+      }
+      if (failed === 0 && canStamp && !partialRead) {
         await db.query('UPDATE dns_zones SET record_count=$1, records_collected_at=NOW() WHERE id=$2', [stored, zoneDbId]);
       } else {
         if (failed) warn(`[DNS] ${ip} zone ${zone.ZoneName}: ${failed}/${records.length} record writes failed — not marking collection complete`);

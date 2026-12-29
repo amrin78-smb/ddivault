@@ -274,10 +274,16 @@ success, and it never moves the overall verdict. ⛔ **Any applicable failure wi
 ## collector/ — data retention (1.44.0)
 
 retention.js
-  retentionTick(db) — prune dhcp_events/dhcp_scope_history/lease_history by own timestamp + dns_records by per-zone proof stamps; bounded batches, stops on shutdown
-  POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, reclaim (guarded VACUUM FULL dns_records)
+  retentionTick(db, ctx, opts) — prune dhcp_events/dhcp_scope_history/lease_history by own timestamp + dns_records by per-zone proof stamps, then reclaim; bounded batches, stops on shutdown, never rejects
+    ctx  = { log, warn }
+    opts = { batchSize, maxPerTick, maxZoneFraction, isShuttingDown, reclaim } — EVERY bound lives here; defaults in TICK_DEFAULTS
+    returns { deleted, stages: [{name, ok, error?}], reclaim }
+  reclaim(db, ctx, opts) — guarded `VACUUM FULL dns_records`. Gates (quiet window, min interval, in-flight, ownership, bloat) each return `{ran:false, reason}` and LOG it. Bounds the wait with lock_timeout AND the hold with statement_timeout, both RESET after
+  RECLAIM_DEFAULTS — quiet window / min interval / bloat / fillfactor / both timeouts. NOT settings, and no Settings surface is planned
+  POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords (isolated per zone)
 settings.js
   getSettingInt(db, key, default) — app_settings int; absent/malformed -> default
-  applyFloor(value, floor) — 0 = keep forever, else max(value, floor)
+  applyFloor(value, floor) — 0 = keep forever, else max(value, floor); a NEGATIVE value also means keep forever and warns ONCE per process
 dnsRecordDelete.js
-  interpretDeleteResult(...) — classify a WinRM delete: ok / already absent (success, `already_absent:true`) / failure; shared by DELETE /api/dns/records and /api/v1/dns/records/:id
+  interpretDeleteResult(...) — classify a WinRM delete: ok / already absent (success, `already_absent:true`) / failure; shared by DELETE /api/dns/records, POST /api/dns/stale-records/cleanup and /api/v1/dns/records/:id
+  ⛔ powershellRunner exports only `removeDnsRecordOutcome`. The boolean `removeDnsRecord` wrapper was REMOVED: it collapsed `not_found` into false, and a caller that missed the change counted an already-scavenged record as a failure

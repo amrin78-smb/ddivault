@@ -755,9 +755,11 @@ async function removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, 
   return interpretDeleteResult(await runPS(serverIp, script, auth, true));
 }
 
-async function removeDnsRecord(serverIp, zoneName, hostname, recordType, recordData, auth) {
-  return (await removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, recordData, auth)).outcome === 'removed';
-}
+// ⛔ There is deliberately NO boolean removeDnsRecord() wrapper. It existed, it
+// collapsed `not_found` into false, and the one call site that still used it (the
+// stale-records cleanup route) was missed when the outcome form was introduced —
+// exactly the class of bug the wrapper invites. Callers read the {outcome, ok,
+// removeRow} triple from collector/dnsRecordDelete.js and decide for themselves.
 
 async function addDnsZone(serverIp, zoneName, zoneType, replicationScope, auth) {
   const scope = replicationScope || 'Domain';
@@ -949,7 +951,6 @@ module.exports = {
   addDnsPtrRecord,
   addDnsMxRecord,
   addDnsTxtRecord,
-  removeDnsRecord,
   removeDnsRecordOutcome,
   buildRemoveDnsRecordScript,
   addDnsZone,

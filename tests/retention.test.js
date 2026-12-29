@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { getSettingInt, applyFloor } = require('../collector/settings');
-const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, dnsEligibilityClauses, reclaim, retentionTick } = require('../collector/retention');
+const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, dnsEligibilityClauses, reclaim, retentionTick, RECLAIM_DEFAULTS } = require('../collector/retention');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -634,4 +634,174 @@ test('dns prune (real SQL): a zone whose records_collected_at is NULL has nothin
     await c.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
     await c.end();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Final fix wave (1.44.0): bounded hold, visible skips, per-zone isolation
+// ---------------------------------------------------------------------------
+
+/** Capture console.log/error for the duration of `fn`. */
+async function captured(fn) {
+  const ol = console.log, oe = console.error;
+  const lines = [];
+  console.log = (...a) => lines.push(a.join(' '));
+  console.error = (...a) => lines.push(a.join(' '));
+  try { await fn(); } finally { console.log = ol; console.error = oe; }
+  return lines;
+}
+
+test('reclaim: statement_timeout bounds the HOLD, not just the wait for the lock', async () => {
+  // ⛔ lock_timeout only bounds how long we WAIT for ACCESS EXCLUSIVE. Once it is
+  // granted nothing bounded how long readers were blocked — the spec's anti-goal
+  // names exactly "any unattended operation that can block readers indefinitely".
+  const db = reclaimDb();
+  await reclaim(db, {}, rcfg());
+  const idx = (n) => db.queries.findIndex(q => (q.sql || '').includes(n) || (q.params || []).some(p => String(p).includes(n)));
+  const st = db.queries.filter(q => (q.sql || '').includes('statement_timeout'));
+  assert.ok(st.length >= 1, 'a statement_timeout must be set on the same checked-out client');
+  assert.ok(db.queries.findIndex(q => (q.sql || '').includes("set_config('statement_timeout'")) < db.queries.findIndex(q => (q.sql || '').includes('VACUUM FULL')),
+    'it must be set BEFORE the VACUUM, or it bounds nothing');
+  assert.ok(db.queries.some(q => (q.sql || '').trim() === 'RESET statement_timeout'), 'and reset with RESET, matching lock_timeout');
+  assert.ok(db.queries.findIndex(q => (q.sql || '').trim() === 'RESET statement_timeout') > db.queries.findIndex(q => (q.sql || '').includes('VACUUM FULL')));
+  void idx;
+});
+
+test('reclaim: both timeouts are reset on the same client even when the VACUUM fails', async () => {
+  const pooled = reclaimDb(), client = reclaimDb({ failOn: 'VACUUM FULL' });
+  let released = 0;
+  client.release = () => { released++; };
+  pooled.connect = async () => client;
+  await captured(() => reclaim(pooled, {}, rcfg()));
+  assert.ok(client.queries.some(q => (q.sql || '').trim() === 'RESET lock_timeout'), 'lock_timeout reset');
+  assert.ok(client.queries.some(q => (q.sql || '').trim() === 'RESET statement_timeout'), 'statement_timeout reset');
+  assert.strictEqual(released, 1, 'the client is released whatever happened');
+});
+
+test('reclaim: EVERY skip reason is logged, so an operator can see why the space did not come back', async () => {
+  // ⛔ The quiet-window, min-interval and bloat gates returned silently. On a
+  // collector whose start hour sits outside [01:00,05:00) that is the whole feature
+  // declining to run, forever, with nothing in the log to say so.
+  const cases = [
+    ['outside quiet window', reclaimDb(), rcfg({ now: NOON })],
+    ['ran recently', reclaimDb(), rcfg({ state: { lastRunAt: QUIET.getTime() - 3600 * 1000 } })],
+    ['bloat threshold not met', reclaimDb({ size: 1e9, live: 1e7, width: 100 }), rcfg()],
+    ['invalid option: fillfactor', reclaimDb(), rcfg({ fillfactor: NaN })],
+    ['shutting down', reclaimDb(), { ...rcfg(), isShuttingDown: () => true }],
+  ];
+  for (const [reason, db, cfg] of cases) {
+    let r;
+    const lines = await captured(async () => { r = await reclaim(db, {}, cfg); });
+    assert.strictEqual(r.ran, false, `${reason}: must not run`);
+    assert.strictEqual(r.reason, reason, `expected reason ${reason}, got ${r.reason}`);
+    assert.ok(lines.some(l => l.includes('reclaim skipped') && l.includes(reason)),
+      `${reason}: the skip must be logged (lines: ${JSON.stringify(lines)})`);
+  }
+});
+
+test('dns prune: a DB error on one zone does not abandon the zones after it', async () => {
+  // ⛔ The whole zone loop sat in one try/catch, so a failure on zone 5 silently cost
+  // zones 6..N for that tick. pruneByAge isolates per table; collector/dns/sync.js
+  // makes the same point ("one bad zone must not cost the other 338").
+  const zones = [
+    { zone_id: 1, candidates: '10', total: '100' },
+    { zone_id: 2, candidates: '10', total: '100' },
+    { zone_id: 3, candidates: '10', total: '100' },
+  ];
+  const db = fakeDb();
+  const base = db.query;
+  db.query = (sql, params) => {
+    if (sql.includes('GROUP BY z.id')) { base.call(db, sql, params); return Promise.resolve({ rows: zones }); }
+    if (sql.startsWith('DELETE FROM dns_records')) {
+      base.call(db, sql, params);
+      if (params[2] === 2) return Promise.reject(new Error('deadlock detected'));
+      return Promise.resolve({ rowCount: 10 });
+    }
+    return base.call(db, sql, params);
+  };
+  let r;
+  const lines = await captured(async () => { r = await pruneDnsRecords(db, 7, DNS_OPTS); });
+  assert.deepStrictEqual(deletesOfDns(db).map(q => q.params[2]), [1, 2, 3], 'zone 3 must still be attempted after zone 2 failed');
+  assert.strictEqual(r.deleted, 20, 'the two healthy zones are still pruned');
+  assert.ok(lines.some(l => l.includes('deadlock detected')), 'the failing zone is reported');
+});
+
+test('dns prune: a failure fetching the zone list is still handled, not thrown', async () => {
+  const db = { query: () => Promise.reject(new Error('connection refused')) };
+  let r;
+  await captured(async () => { r = await pruneDnsRecords(db, 7, DNS_OPTS); });
+  assert.deepStrictEqual(r, { deleted: 0, zonesSkipped: 0 }, 'the outer failure must still resolve');
+});
+
+test('settings: a negative retention value warns once, instead of silently keeping forever', () => {
+  // Fresh module instance: the once-per-process flag is module state, and other
+  // tests in this file already pass negative values through applyFloor.
+  const p = require.resolve('../collector/settings');
+  delete require.cache[p];
+  const fresh = require(p);
+  const ow = console.warn;
+  const lines = [];
+  console.warn = (...a) => lines.push(a.join(' '));
+  try {
+    assert.strictEqual(fresh.applyFloor(-1, 30), 0, 'the behaviour does not change: negative still means keep forever');
+    assert.strictEqual(fresh.applyFloor(-5, 30), 0);
+    assert.strictEqual(fresh.applyFloor(0, 30), 0, '0 is the documented off switch and must stay silent');
+  } finally {
+    console.warn = ow;
+    delete require.cache[p];
+  }
+  assert.strictEqual(lines.length, 1, `exactly one warn per process, got ${lines.length}: ${JSON.stringify(lines)}`);
+  assert.match(lines[0], /negative/, 'the warn must say what was wrong');
+  assert.match(lines[0], /keep forever/, 'and what it did instead');
+});
+
+// ---------------------------------------------------------------------------
+// I-1: the reclaim must actually get a chance to run
+// ---------------------------------------------------------------------------
+
+const collectorSrc = () => fs.readFileSync(path.join(__dirname, '..', 'collector', 'collector.js'), 'utf8');
+/** Evaluate a source-literal ms expression like `60 * 60 * 1000`. */
+function msLiteral(expr) {
+  return expr.split('*').map(s => Number(s.trim())).reduce((a, b) => a * b, 1);
+}
+
+test('collector: the reclaim has its own timer short enough to land in the quiet window', () => {
+  // ⛔ THE BUG: a 12 h timer lands on exactly two hours of the day — h0 and
+  // (h0+12) mod 24, where h0 is the collector's START hour — while reclaim() only
+  // runs inside [01:00, 05:00). That intersects for only 8 of 24 start hours, so on
+  // ~2/3 of installs the reclaim never fired, and every deploy re-rolled h0.
+  const src = collectorSrc();
+  const m = src.match(/const INTERVAL_RECLAIM\s*=\s*([0-9*\s]+);/);
+  assert.ok(m, 'collector.js must define INTERVAL_RECLAIM');
+  const ms = msLiteral(m[1]);
+  const windowMs = (RECLAIM_DEFAULTS.quietEndHour - RECLAIM_DEFAULTS.quietStartHour) * 3600 * 1000;
+  assert.ok(ms > 0 && ms <= windowMs,
+    `a tick must be guaranteed to land inside the ${windowMs / 3600000} h quiet window; ${ms / 3600000} h cannot`);
+  assert.ok(ms <= 60 * 60 * 1000, 'hourly or shorter: every gate is cheap and the min-interval gate still holds it to once per 7 days');
+  assert.match(src, /_every\(runReclaim,\s*INTERVAL_RECLAIM\)/, 'the timer must actually be armed');
+  assert.match(src, /async function runReclaim\(\)[\s\S]{0,400}reclaim\(/, 'runReclaim must call retention.reclaim');
+});
+
+test('collector: the retention tick result is no longer discarded silently', () => {
+  assert.match(collectorSrc(), /runRetention[\s\S]*?const (r|res|out)\s*=\s*await retentionTick\(/,
+    'the tick returns per-stage outcomes and the reclaim reason; throwing them away is why nothing was visible');
+});
+
+test('reclaim: two callers cannot overlap (the hourly timer and the retention tick)', async () => {
+  // Both the new hourly timer and retentionTick call reclaim(). lastRunAt is only
+  // written AFTER the VACUUM, so without an in-flight guard both would pass every
+  // gate and the second would sit on ACCESS EXCLUSIVE behind the first.
+  const db = reclaimDb();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const slow = { ...db, query: async (sql, p) => { if (String(sql).includes('VACUUM FULL')) await gate; return db.query(sql, p); } };
+  let second;
+  const first = reclaim(slow, {}, rcfg({ state: { lastRunAt: 0 } }));
+  const lines = await captured(async () => {
+    second = await reclaim(reclaimDb(), {}, rcfg({ state: { lastRunAt: 0 } }));
+    release();
+    await first;
+  });
+  assert.strictEqual(second.ran, false, 'the overlapping call must decline');
+  assert.strictEqual(second.reason, 'already running');
+  assert.ok(lines.some(l => l.includes('already running')), 'and say so in the log');
 });

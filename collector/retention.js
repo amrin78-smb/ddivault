@@ -1,9 +1,9 @@
 'use strict';
 const { applyFloor, getSettingInt } = require('./settings');
 /**
- * Data retention: the policy table and the SQL predicate that decides which
- * dns_records rows are dead. The prune functions and the tick that composes
- * them are added by later tasks.
+ * Data retention: the policy table, the SQL predicate that decides which
+ * dns_records rows are dead, the prune functions, the disk-space reclaim, and
+ * `retentionTick` which composes all of them. Everything lives in this file.
  */
 
 /**
@@ -178,13 +178,22 @@ async function pruneDnsRecords(db, graceDays, opts) {
         log(`[Retention] skipped dns zone ${z.zone_id}: ${candidates} of ${total} records would be deleted, above the ${maxZoneFraction} cap`);
         continue;
       }
-      for (;;) {
-        if (isShuttingDown()) break;
-        if (result.deleted >= maxPerTick) break;
-        const r = await db.query(sql, [graceDays, batchSize, z.zone_id]);
-        const n = r.rowCount || 0;
-        result.deleted += n;
-        if (n === 0 || n < batchSize) break;
+      // ⛔ Isolated PER ZONE, as pruneByAge is per table: a deadlock or a lock timeout
+      // on one zone used to abandon every zone after it for the whole tick, and with
+      // only two ticks a day that is most of a day's pruning lost to one bad zone.
+      // collector/dns/sync.js makes the same point: one bad zone must not cost the
+      // other 338. The outer catch stays for the zone-list query itself.
+      try {
+        for (;;) {
+          if (isShuttingDown()) break;
+          if (result.deleted >= maxPerTick) break;
+          const r = await db.query(sql, [graceDays, batchSize, z.zone_id]);
+          const n = r.rowCount || 0;
+          result.deleted += n;
+          if (n === 0 || n < batchSize) break;
+        }
+      } catch (e) {
+        console.error(`[Retention] error on dns zone ${z.zone_id}:`, e.message);
       }
     }
   } catch (e) {
@@ -194,7 +203,12 @@ async function pruneDnsRecords(db, graceDays, opts) {
   return result;
 }
 
-/** Reclaim defaults. Overridable per call through opts.reclaim (Task 11 wires settings). */
+/**
+ * Reclaim defaults. Overridable per call through opts.reclaim — which is how the
+ * tests inject a clock and state. These are NOT settings: there is no Settings
+ * surface for them and none is planned (deferred by ruling), so this is the only
+ * place they are defined.
+ */
 const RECLAIM_DEFAULTS = {
   quietStartHour: 1,        // server-local hour the quiet window opens (inclusive)
   quietEndHour: 5,          // ... and closes (exclusive); start > end wraps midnight
@@ -203,10 +217,27 @@ const RECLAIM_DEFAULTS = {
   minBytes: 64 * 1024 * 1024, // ignore tables too small for a rewrite to matter
   fillfactor: 90,           // headroom so ~99.8% HOT updates survive the repack
   lockTimeoutMs: 5000,      // VACUUM FULL aborts after this rather than queueing
+  // ⛔ lock_timeout bounds only the WAIT for ACCESS EXCLUSIVE. Once the lock is
+  // granted, nothing bounds how long every reader of dns_records is blocked, and
+  // "an unattended operation that can block readers indefinitely" is a named
+  // anti-goal. statement_timeout is the other half and must be set together with it.
+  // 15 min: production dns_records is ~1 GB and a VACUUM FULL rewrite of that is
+  // minutes, so this is generous headroom for slow storage yet still a hard ceiling
+  // on how long the table can be unreadable.
+  statementTimeoutMs: 15 * 60 * 1000,
 };
 
 /** Module-level run record, so the min-interval holds across ticks. Tests pass opts.reclaim.state. */
 const reclaimState = { lastRunAt: 0 };
+
+/**
+ * In-flight guard, module level so it covers EVERY caller — today the collector's
+ * hourly reclaim timer and retentionTick's reclaim stage, both of which can be due
+ * in the same quiet window. state.lastRunAt is written only AFTER the VACUUM, so
+ * without this both would pass every gate and the second would sit on
+ * ACCESS EXCLUSIVE behind the first. It is set before the first gate that awaits.
+ */
+let _reclaimInFlight = false;
 
 const RECLAIM_OWNER_SQL = `SELECT (c.relowner = r.oid OR r.rolsuper) AS owned
 FROM pg_class c, pg_roles r
@@ -259,22 +290,29 @@ async function reclaim(db, ctx, opts = {}) {
   const now = o.now || new Date();
   // Fail CLOSED on any option that is not a finite number: NaN makes every `<` false,
   // which would open the gates it is meant to close. Refused before any query.
-  const numeric = ['quietStartHour', 'quietEndHour', 'minIntervalMs', 'bloatThreshold', 'minBytes', 'fillfactor', 'lockTimeoutMs'];
+  // ⛔ EVERY gate returns through skip(), which LOGS. Three of them used to return
+  // silently, and because the 12 h tick lands on only two hours of the day, the
+  // quiet-window gate declined the whole feature on ~2/3 of installs with nothing in
+  // the log to say why the space never came back. The volume is bounded: the hourly
+  // reclaim timer makes this at most ~24 lines a day.
+  const skip = (reason) => { log(`[Retention] reclaim skipped: ${reason}`); return { ran: false, reason }; };
+  const numeric = ['quietStartHour', 'quietEndHour', 'minIntervalMs', 'bloatThreshold', 'minBytes', 'fillfactor', 'lockTimeoutMs', 'statementTimeoutMs'];
   for (const k of numeric) {
     if (typeof o[k] !== 'number' || !Number.isFinite(o[k])) {
-      return { ran: false, reason: `invalid option: ${k}` };
+      return skip(`invalid option: ${k}`);
     }
   }
-  if (o.now !== undefined && (!(o.now instanceof Date) || Number.isNaN(o.now.getTime()))) return { ran: false, reason: 'invalid option: now' };
-  const skip = (reason) => { log(`[Retention] reclaim skipped: ${reason}`); return { ran: false, reason }; };
+  if (o.now !== undefined && (!(o.now instanceof Date) || Number.isNaN(o.now.getTime()))) return skip('invalid option: now');
+  if (_reclaimInFlight) return skip('already running');
   let client = null;
+  _reclaimInFlight = true;
   try {
-    if (opts.isShuttingDown && opts.isShuttingDown()) return { ran: false, reason: 'shutting down' };
-    if (!inQuietWindow(now, o.quietStartHour, o.quietEndHour)) return { ran: false, reason: 'outside quiet window' };
-    if (now.getTime() - state.lastRunAt < o.minIntervalMs) return { ran: false, reason: 'ran recently' };
+    if (opts.isShuttingDown && opts.isShuttingDown()) return skip('shutting down');
+    if (!inQuietWindow(now, o.quietStartHour, o.quietEndHour)) return skip('outside quiet window');
+    if (now.getTime() - state.lastRunAt < o.minIntervalMs) return skip('ran recently');
     // Memory is reset by every restart/deploy; the persisted value is what holds the interval.
     const persisted = await readLastRun(db, now.getTime());
-    if (now.getTime() - persisted < o.minIntervalMs) return { ran: false, reason: 'ran recently' };
+    if (now.getTime() - persisted < o.minIntervalMs) return skip('ran recently');
 
     const own = await db.query(RECLAIM_OWNER_SQL);
     if (!own.rows[0] || own.rows[0].owned !== true) {
@@ -290,11 +328,16 @@ async function reclaim(db, ctx, opts = {}) {
     const est = live * (width + 28);
     const bloat = size > 0 ? 1 - est / size : 0;
     if (size < o.minBytes || !(bloat >= o.bloatThreshold)) {
-      return { ran: false, reason: 'bloat threshold not met' };
+      return skip('bloat threshold not met');
     }
 
     client = typeof db.connect === 'function' ? await db.connect() : db;
+    // Both halves, on the one checked-out connection (a session SET does not follow
+    // a pool): lock_timeout bounds the WAIT for the lock, statement_timeout bounds
+    // how long readers stay blocked once it is held. Set before the VACUUM or
+    // neither bounds anything; both RESET in the finally below.
     await client.query(`SELECT set_config('lock_timeout', $1, false)`, [`${o.lockTimeoutMs}ms`]);
+    await client.query(`SELECT set_config('statement_timeout', $1, false)`, [`${o.statementTimeoutMs}ms`]);
     await client.query(`ALTER TABLE dns_records SET (fillfactor = ${Number(o.fillfactor) | 0})`);
     await client.query('VACUUM FULL dns_records');
     state.lastRunAt = now.getTime();
@@ -313,8 +356,10 @@ async function reclaim(db, ctx, opts = {}) {
   } finally {
     if (client) {
       try { await client.query('RESET lock_timeout'); } catch (_) { /* session may be dead */ }
+      try { await client.query('RESET statement_timeout'); } catch (_) { /* session may be dead */ }
       if (client !== db && typeof client.release === 'function') client.release();
     }
+    _reclaimInFlight = false;
   }
 }
 
@@ -370,4 +415,4 @@ async function retentionTick(db, ctx, opts = {}) {
   return out;
 }
 
-module.exports = { POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, reclaim, retentionTick };
+module.exports = { POLICIES, RECLAIM_DEFAULTS, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, reclaim, retentionTick };

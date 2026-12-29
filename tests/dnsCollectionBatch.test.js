@@ -308,14 +308,16 @@ const WSERVER = { id: 7, ip_address: IP };
 const QUIET = { log() {}, warn() {} };
 
 // failOn: indexes (0-based among record upserts) that reject. rowCountFor: override.
-function writerDb({ failOn = [], rowCount = 1 } = {}) {
+function writerDb({ failOn = [], rowCount = 1, prior = 0 } = {}) {
   const q = [];
   let n = 0;
   return {
     q,
     query(sql, params) {
       q.push({ sql, params });
-      if (sql.includes('INSERT INTO dns_zones')) return Promise.resolve({ rows: [{ id: 42 }] });
+      // `prior` is the zone's record_count BEFORE this collection: the upsert does not
+      // touch that column, so RETURNING gives the pre-existing value (0 for a new zone).
+      if (sql.includes('INSERT INTO dns_zones')) return Promise.resolve({ rows: [{ id: 42, record_count: prior }] });
       if (sql.includes('INSERT INTO dns_records')) {
         const i = n++;
         if (failOn.includes(i)) return Promise.reject(new Error('boom'));
@@ -418,4 +420,62 @@ test('call sites: BOTH agent ingest calls in ws-server.js opt out of the stamp',
   const calls = t.match(/writers\.writeDnsZones\([\s\S]*?\n\s*\}, [^)]*\)/g) || [];
   assert.strictEqual(calls.length, 2, 'expected exactly the two agent writeDnsZones calls');
   for (const c of calls) assert.match(c, /trustRecordCompleteness:\s*false/, `call lacks opt-out: ${c}`);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// F. The partial-read belt — the one live-deletion path the cap cannot catch
+// ════════════════════════════════════════════════════════════════════════════
+//
+// getDnsRecordsBatch emits Ok=$true with whatever Get-DnsServerResourceRecord
+// returned, and indexZoneBatch trusts r.Ok. A Windows DNS server that returned a
+// SUBSET of a zone without a terminating error would be written as a complete
+// enumeration and stamped. Eight consecutive days of that and the missing 40% ages
+// past the 7-day grace and is deleted as orphaned.
+//
+// ⛔ The per-zone cap CANNOT catch it: measured on production the highest real orphan
+// fraction is 0.889 against a 0.98 cap, and a 40% partial read moves a big zone to
+// roughly 0.93 — still under. The belt therefore lives at the STAMP, not the delete.
+
+test('belt: a collapse to under half the previous count withholds the stamp and says so', async () => {
+  const db = writerDb({ prior: 1000 });
+  const warns = [];
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } },
+    { log() {}, warn: (m) => warns.push(m) });
+  const u = db.zoneUpdate();
+  assert.strictEqual(u.length, 1);
+  assert.ok(!/records_collected_at/.test(u[0].sql), 'a suspected partial read must not be stamped as complete');
+  assert.strictEqual(u[0].params[0], 2, 'record_count still reports what was actually stored');
+  assert.ok(warns.some(w => /p\.test/.test(w) && /1000/.test(w)), `the drop must be logged: ${JSON.stringify(warns)}`);
+});
+
+test('belt: a legitimate large deletion self-recovers on the next cycle', async () => {
+  // record_count is written even when the stamp is withheld, so the lower count
+  // becomes the new baseline and the following collection stamps normally.
+  const first = writerDb({ prior: 1000 });
+  await writers.writeDnsZones(first, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.ok(!/records_collected_at/.test(first.zoneUpdate()[0].sql), 'cycle 1 withholds');
+  assert.strictEqual(first.zoneUpdate()[0].params[0], 2, 'cycle 1 still lowers the baseline to 2');
+
+  const second = writerDb({ prior: 2 });   // what cycle 1 wrote
+  await writers.writeDnsZones(second, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.match(second.zoneUpdate()[0].sql, /records_collected_at/, 'cycle 2 stamps against the new baseline');
+});
+
+test('belt: a zone with no prior count is never blocked', async () => {
+  for (const prior of [0, null, undefined]) {
+    const db = writerDb({ prior });
+    await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a')] } }, QUIET);
+    assert.match(db.zoneUpdate()[0].sql, /records_collected_at/, `prior=${prior}: a first-ever collection must stamp`);
+  }
+});
+
+test('belt: a verified-empty zone still stamps, and a mild drop is not a partial read', async () => {
+  const empty = writerDb({ prior: 0 });
+  await writers.writeDnsZones(empty, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [] } }, QUIET);
+  assert.match(empty.zoneUpdate()[0].sql, /records_collected_at/, 'read-and-empty is proof, not a drop');
+
+  // 2 of 3 is a 33% drop — ordinary churn, well inside the coarse threshold.
+  const mild = writerDb({ prior: 3 });
+  await writers.writeDnsZones(mild, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.match(mild.zoneUpdate()[0].sql, /records_collected_at/, 'a mild drop must not withhold the stamp');
 });
