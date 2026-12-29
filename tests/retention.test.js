@@ -98,17 +98,24 @@ test('dns predicate: deletes only from eligible zones', () => {
   assert.match(sql, /z\.is_auto_created = FALSE/, 'auto-created zones excluded');
 });
 
-test('dns predicate: compares against the per-zone high-water mark, not now()', () => {
+test('dns predicate: compares against the zone collection stamp, not now()', () => {
   const sql = dnsPruneSql();
-  assert.match(sql, /MAX\(last_seen\)[\s\S]*GROUP BY zone_id/, 'high-water mark is MAX(last_seen) grouped by zone_id');
-  assert.match(sql, /r\.last_seen < hw\.high_water - make_interval\(days => \$1\)/, 'records compare to the high-water mark minus grace');
+  assert.match(sql, /r\.last_seen < z\.records_collected_at - make_interval\(days => \$1\)/, 'records compare to the zone collection stamp minus grace');
   assert.doesNotMatch(sql, /last_seen\s*<\s*(NOW|now)\(\)/, 'an absolute-age rule would delete live BIND/PowerDNS records whose zone is never re-read');
   assert.doesNotMatch(sql, /INTERVAL\s*'/i, 'intervals must be make_interval, never a literal');
   assert.match(sql, /LIMIT \$2/, 'each statement is row-bounded');
 });
 
+test('dns predicate: requires a collection within the last 24 hours', () => {
+  assert.match(dnsPruneSql(), /records_collected_at > NOW\(\) - make_interval\(hours => 24\)/, 'a zone not successfully collected recently must never be pruned; also makes a NULL stamp match nothing');
+});
+
+test('dns predicate: never derives a high-water mark from last_seen', () => {
+  assert.ok(!/MAX\(\s*last_seen\s*\)/i.test(dnsPruneSql()), 'the predicate must not derive a high-water mark — a single-row UI insert can advance it');
+});
+
 test('dns predicate: keys on zone_id, never zone_name', () => {
   const sql = dnsPruneSql();
   assert.doesNotMatch(sql, /zone_name/, 'one zone name is several dns_zones rows, one per server');
-  assert.match(sql, /GROUP BY zone_id/);
+  assert.match(sql, /z\.id = r\.zone_id/, 'joins on zone_id');
 });

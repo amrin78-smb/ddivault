@@ -18,12 +18,15 @@ const POLICIES = [
 /**
  * DELETE for dead dns_records rows. Params: $1 = grace days, $2 = row limit.
  *
- * A record is dead when it is older than its OWN ZONE's newest record by more
- * than the grace period, in a zone that was collected in the last 24 hours.
- * Deliberately NOT an absolute-age rule: on the BIND/PowerDNS path a zone whose
- * SOA serial is unchanged is never re-read, so its records legitimately keep an
- * old last_seen. The high-water mark (MAX(last_seen) per zone_id) freezes with
- * the zone, so a collection outage of any length deletes nothing.
+ * A record is dead when it is older than the zone's last SUCCESSFUL full record
+ * collection (dns_zones.records_collected_at) by more than the grace period, and
+ * that collection happened in the last 24 hours. The stamp is written only by the
+ * collection path, so no single-row write (e.g. the UI "create record" upsert,
+ * which sets last_seen = NOW()) can advance it. Deliberately NOT derived from
+ * MAX(last_seen), and NOT an absolute-age rule: on the BIND/PowerDNS path a zone
+ * whose SOA serial is unchanged is never re-read, so its records legitimately
+ * keep an old last_seen. A NULL stamp makes both comparisons NULL, so a zone never
+ * yet stamped matches nothing.
  *
  * Keys on zone_id, never zone_name: one zone name exists as several dns_zones
  * rows, one per server. Only forward, non-auto-created Primary zones qualify.
@@ -34,16 +37,11 @@ WHERE id IN (
   SELECT r.id
   FROM dns_records r
   JOIN dns_zones z ON z.id = r.zone_id
-  JOIN (
-    SELECT zone_id, MAX(last_seen) AS high_water
-    FROM dns_records
-    GROUP BY zone_id
-  ) hw ON hw.zone_id = r.zone_id
   WHERE z.zone_type = 'Primary'
     AND z.is_reverse = FALSE
     AND z.is_auto_created = FALSE
-    AND r.last_seen < hw.high_water - make_interval(days => $1)
-    AND hw.high_water > NOW() - make_interval(hours => 24)
+    AND z.records_collected_at > NOW() - make_interval(hours => 24)
+    AND r.last_seen < z.records_collected_at - make_interval(days => $1)
   ORDER BY r.id
   LIMIT $2
 )`;
