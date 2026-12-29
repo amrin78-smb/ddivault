@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { getSettingInt, applyFloor } = require('../collector/settings');
-const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords } = require('../collector/retention');
+const { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, dnsEligibilityClauses } = require('../collector/retention');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -348,4 +348,23 @@ test('dns prune: the zone-scoped delete keys on zone_id and the unscoped SQL is 
   const db = dnsDb([{ zone_id: 42, candidates: '5', total: '100' }], [5]);
   await pruneDnsRecords(db, 7, DNS_OPTS);
   assert.deepStrictEqual(deletesOfDns(db)[0].params, [7, 100, 42]);
+});
+
+test('dns prune: maxPerTick bounds the work of one run, across batches and zones', async () => {
+  // Every DELETE returns a full batch, so ONLY the maxPerTick check can stop the loop.
+  const db = dnsDb([{ zone_id: 1, candidates: '500', total: '1000' }, { zone_id: 2, candidates: '500', total: '1000' }], [100, 100, 100, 100, 100, 100]);
+  const r = await pruneDnsRecords(db, 7, { ...DNS_OPTS, batchSize: 100, maxPerTick: 150 });
+  assert.strictEqual(deletesOfDns(db).length, 2, 'stops once deleted >= maxPerTick (100 < 150, then 200 >= 150)');
+  assert.deepStrictEqual(deletesOfDns(db).map(q => q.params[2]), [1, 1], 'the second zone is never reached');
+  assert.strictEqual(r.deleted, 200, 'reports what was actually deleted; the ceiling is checked between batches');
+});
+
+test('dns prune: the count query and the DELETE share one eligibility predicate', async () => {
+  const frag = dnsEligibilityClauses();
+  assert.ok(dnsPruneSql().includes(frag), 'the DELETE embeds the shared predicate verbatim');
+  assert.ok(dnsPruneSql(true).includes(frag), 'the zone-scoped DELETE embeds it too');
+  const db = dnsDb([]);
+  await pruneDnsRecords(db, 7, DNS_OPTS);
+  const counts = db.queries.find(q => q.sql.includes('GROUP BY z.id')).sql;
+  assert.ok(counts.includes(frag), 'the count query measures the same predicate the DELETE applies');
 });

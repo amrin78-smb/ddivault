@@ -17,6 +17,20 @@ const POLICIES = [
 ];
 
 /**
+ * The ONE definition of which dns_records rows are dead (aliases z = dns_zones,
+ * r = dns_records; $1 = grace days). Both the DELETE and the per-zone count that
+ * the cap judges interpolate this, so the cap always measures the row set that is
+ * actually deleted.
+ */
+function dnsEligibilityClauses() {
+  return `z.zone_type = 'Primary'
+    AND z.is_reverse = FALSE
+    AND z.is_auto_created = FALSE
+    AND z.records_collected_at > NOW() - make_interval(hours => 24)
+    AND r.last_seen < z.records_collected_at - make_interval(days => $1)`;
+}
+
+/**
  * DELETE for dead dns_records rows. Params: $1 = grace days, $2 = row limit.
  *
  * A record is dead when it is older than the zone's last SUCCESSFUL full record
@@ -41,11 +55,7 @@ WHERE id IN (
   SELECT r.id
   FROM dns_records r
   JOIN dns_zones z ON z.id = r.zone_id
-  WHERE z.zone_type = 'Primary'
-    AND z.is_reverse = FALSE
-    AND z.is_auto_created = FALSE
-    AND z.records_collected_at > NOW() - make_interval(hours => 24)
-    AND r.last_seen < z.records_collected_at - make_interval(days => $1)${zoneClause}
+  WHERE ${dnsEligibilityClauses()}${zoneClause}
   ORDER BY r.id
   LIMIT $2
 )`;
@@ -117,14 +127,11 @@ WHERE id IN (
  * Same eligibility and age predicate as dnsPruneSql(). Param: $1 = grace days.
  */
 const DNS_ZONE_COUNTS_SQL = `SELECT z.id AS zone_id,
-  COUNT(*) FILTER (WHERE r.last_seen < z.records_collected_at - make_interval(days => $1)) AS candidates,
-  COUNT(*) AS total
+  COUNT(*) AS candidates,
+  (SELECT COUNT(*) FROM dns_records t WHERE t.zone_id = z.id) AS total
 FROM dns_zones z
 JOIN dns_records r ON r.zone_id = z.id
-WHERE z.zone_type = 'Primary'
-  AND z.is_reverse = FALSE
-  AND z.is_auto_created = FALSE
-  AND z.records_collected_at > NOW() - make_interval(hours => 24)
+WHERE ${dnsEligibilityClauses()}
 GROUP BY z.id
 ORDER BY z.id`;
 
@@ -195,4 +202,4 @@ async function retentionTick(db, ctx, opts) { // eslint-disable-line no-unused-v
   return { deleted: 0 };
 }
 
-module.exports = { POLICIES, dnsPruneSql, pruneByAge, pruneDnsRecords, retentionTick };
+module.exports = { POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge, pruneDnsRecords, retentionTick };
