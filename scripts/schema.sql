@@ -755,7 +755,9 @@ ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS scavenging_enabled BOOLEAN;
 ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS aging_enabled BOOLEAN;
 ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS last_scavenged TIMESTAMPTZ;
 -- Proof that a zone's records were COMPLETELY enumerated. Stamped only by the
--- record write path in collector/writers.js, and ONLY when stored == attempted.
+-- record write path in collector/writers.js (writeDnsZones), and ONLY when the zone
+-- was read successfully AND no record upsert failed. A zone read as genuinely
+-- empty is stamped too (otherwise its orphans would be immortal).
 -- ⛔ Do NOT stamp this from dnsMonitor.js — record_count is useless for exactly
 -- that reason: two producers, one of which counts without writing.
 ALTER TABLE dns_zones ADD COLUMN IF NOT EXISTS records_collected_at TIMESTAMPTZ;

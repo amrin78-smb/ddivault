@@ -493,17 +493,42 @@ async function writeDnsZones(db, server, data, ctx) {
     const zoneDbId = res.rows[0]?.id;
     const records = recordsByZone[zone.ZoneName];
     if (zoneDbId && !zone.IsReverseLookupZone && !zone.IsAutoCreated && zone.ZoneType === 'Primary'
-        && records && records.length) {
+        && Array.isArray(records)) {
+      // ⛔ An array being PRESENT means "this zone was read successfully"; an empty one
+      // means "read, and genuinely empty" (recordsByZoneFromBatch omits unread zones).
+      // `stored` sums rowCount, which is 1 for an insert AND an update under
+      // ON CONFLICT DO UPDATE — i.e. rows touched. Do not copy writeDhcpEvents' isNew
+      // reading (it depends on DO NOTHING). Any failed upsert withholds the stamp.
+      let stored = 0, failed = 0;
       for (const rec of records) {
-        await db.query(
-          `INSERT INTO dns_records (zone_id, hostname, record_type, record_data, ttl, last_seen)
-           VALUES ($1,$2,$3,$4,$5,NOW())
-           ON CONFLICT (zone_id, hostname, record_type, record_data)
-           DO UPDATE SET ttl = EXCLUDED.ttl, last_seen = NOW()`,
-          [zoneDbId, rec.HostName, rec.RecordType, String(rec.RecordData||''), rec.TimeToLive||null]
-        ).catch(() => {});
+        try {
+          const r = await db.query(
+            `INSERT INTO dns_records (zone_id, hostname, record_type, record_data, ttl, last_seen)
+             VALUES ($1,$2,$3,$4,$5,NOW())
+             ON CONFLICT (zone_id, hostname, record_type, record_data)
+             DO UPDATE SET ttl = EXCLUDED.ttl, last_seen = NOW()`,
+            [zoneDbId, rec.HostName, rec.RecordType, String(rec.RecordData||''), rec.TimeToLive||null]
+          );
+          stored += (r && r.rowCount) || 0;
+        } catch (_) { failed++; }
       }
-      await db.query('UPDATE dns_zones SET record_count=$1 WHERE id=$2', [records.length, zoneDbId]);
+      // records_collected_at is the proof the retention prune depends on: stamped
+      // here, inside the writer (never at a call site), only when nothing failed.
+      // ⛔ trustRecordCompleteness === false is the AGENT ingest opt-out (api/ws-server.js).
+      // The agent protocol carries no per-zone completeness assertion, so a truncated or
+      // version-skewed agent payload would store "successfully" and stamp, authorising the
+      // prune to delete every other live record in the zone. Agents and app versions skew
+      // routinely, and today's agent only avoids this by accident (it drops empty zones).
+      // Agent-collected servers therefore stay exempt from the DNS prune (orphans accrue —
+      // the safe direction) until the protocol grows an explicit assertion. Default is to
+      // stamp, so a new call site that forgets the flag is caught in review, not silent.
+      const canStamp = !(ctx && ctx.trustRecordCompleteness === false);
+      if (failed === 0 && canStamp) {
+        await db.query('UPDATE dns_zones SET record_count=$1, records_collected_at=NOW() WHERE id=$2', [stored, zoneDbId]);
+      } else {
+        if (failed) warn(`[DNS] ${ip} zone ${zone.ZoneName}: ${failed}/${records.length} record writes failed — not marking collection complete`);
+        await db.query('UPDATE dns_zones SET record_count=$1 WHERE id=$2', [stored, zoneDbId]);
+      }
     }
   }
   log(`[DNS] ${ip} — synced ${zoneCount} zones`);
@@ -637,6 +662,9 @@ async function writeScanResult(db, subnet, results, ctx) {
  * and one production zone holds ~65,000 records. Writing `[]` for an unread zone would
  * be indistinguishable from "this zone was emptied".
  *
+ * A zone read successfully but holding zero records IS present (as []): that is the
+ * verified-empty proof writeDnsZones stamps. Only unread zones are omitted.
+ *
  * Returns { recordsByZone, unread } — `unread` counts zones the server could not read,
  * which is NOT the same as zones that are genuinely empty.
  */
@@ -648,7 +676,7 @@ function recordsByZoneFromBatch(batch, eligible) {
     const e = b[name];
     if (!e || !e.ok) { unread++; continue; }
     const recs = Array.isArray(e.Records) ? e.Records : (e.Records ? [e.Records] : []);
-    if (recs.length) recordsByZone[name] = recs;
+    recordsByZone[name] = recs; // present even when empty: read-and-empty != unread
   }
   return { recordsByZone, unread };
 }
