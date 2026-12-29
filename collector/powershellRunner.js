@@ -730,7 +730,7 @@ async function addDnsTxtRecord(serverIp, zoneName, hostname, text, ttl, auth) {
   return !!(await runPS(serverIp, script, auth, true) || '').includes('ok');
 }
 
-async function removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, recordData, auth) {
+function buildRemoveDnsRecordScript(zoneName, hostname, recordType, recordData) {
   const z = psq(zoneName);
   const h = psq(hostname);
   let body;
@@ -743,7 +743,15 @@ async function removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, 
   }
   // A record the server no longer has throws under -ErrorAction Stop; report that
   // distinctly (the caller treats it as success) and rethrow everything else.
-  const script = `try { ${body}; Write-Output '${DELETE_OK_MARKER}' } catch { if (($_ | Out-String) -match '${NOT_FOUND_PATTERN}') { Write-Output '${NOT_FOUND_MARKER}' } else { throw } }`;
+  // ⛔ Match on Exception.Message + FullyQualifiedErrorId, NEVER `$_ | Out-String`: that
+  // renders the ErrorRecord with an "At line:1 ..." echo of THIS script, into which the
+  // zone and record names are interpolated, so a record NAMED like the error code would
+  // turn an unrelated failure (access denied) into "not found" and delete a live row.
+  return `try { ${body}; Write-Output '${DELETE_OK_MARKER}' } catch { if (($_.Exception.Message + ' ' + $_.FullyQualifiedErrorId) -match '${NOT_FOUND_PATTERN}') { Write-Output '${NOT_FOUND_MARKER}' } else { throw } }`;
+}
+
+async function removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, recordData, auth) {
+  const script = buildRemoveDnsRecordScript(zoneName, hostname, recordType, recordData);
   return interpretDeleteResult(await runPS(serverIp, script, auth, true));
 }
 
@@ -943,6 +951,7 @@ module.exports = {
   addDnsTxtRecord,
   removeDnsRecord,
   removeDnsRecordOutcome,
+  buildRemoveDnsRecordScript,
   addDnsZone,
   addDnsForwarderZone,
   removeDnsZone,

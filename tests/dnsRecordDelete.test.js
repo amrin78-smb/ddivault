@@ -11,6 +11,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert');
+const { buildRemoveDnsRecordScript } = require('../collector/powershellRunner');
 const { interpretDeleteResult, NOT_FOUND_MARKER, DELETE_OK_MARKER, NOT_FOUND_PATTERN } = require('../collector/dnsRecordDelete');
 
 test('delete: a record the DNS server no longer has is a success, not a 500', () => {
@@ -36,8 +37,8 @@ test('delete: a genuine WinRM failure is still an error', () => {
 });
 
 test('delete: unrecognised output is a failure, never silently a success', () => {
-  const r = interpretDeleteResult('Access is denied');
-  assert.strictEqual(r.outcome, 'failed', 'only a clearly recognised marker may count as success');
+  const r = interpretDeleteResult('token ok then error');
+  assert.strictEqual(r.outcome, 'failed', 'ok must be the LAST line, not merely present; only a clearly recognised marker may count as success');
   assert.strictEqual(r.removeRow, false, 'row must survive an unrecognised result');
 });
 
@@ -48,4 +49,23 @@ test('delete: the not-found pattern matches record/name absence but not zone, au
   assert.ok(!p.test('DNS_ERROR_ZONE_DOES_NOT_EXIST'), 'a missing ZONE is not a missing record');
   assert.ok(!p.test('Access is denied'), 'auth failure must not match');
   assert.ok(!p.test('WinRM cannot process the request'), 'transport failure must not match');
+});
+
+test('delete: the generated script catches not-found on the error MESSAGE/ID, never the script-echoing ErrorRecord text, and rethrows the rest', () => {
+  for (const type of ['A', 'CNAME', 'TXT']) {
+    const sc = buildRemoveDnsRecordScript('example.test', 'host1', type, '10.0.0.1');
+    assert.ok(/\btry \{/.test(sc) && /\} catch \{/.test(sc), `${type}: must wrap the delete in try/catch`);
+    assert.ok(sc.includes('$_.Exception.Message') && sc.includes('$_.FullyQualifiedErrorId'), `${type}: must match on the message and error id`);
+    assert.ok(!sc.includes('Out-String'), `${type}: must not match on Out-String, which echoes the interpolated script text (a record NAMED like the error code would match)`);
+    assert.ok(sc.includes(NOT_FOUND_PATTERN), `${type}: must use the shared not-found pattern`);
+    assert.ok(sc.includes(`Write-Output '${NOT_FOUND_MARKER}'`), `${type}: must emit the not-found marker`);
+    assert.ok(/else \{ throw \}/.test(sc), `${type}: anything that is not a recognised not-found must be rethrown`);
+    assert.ok(sc.includes(`Write-Output '${DELETE_OK_MARKER}'`), `${type}: must still emit ok on success`);
+  }
+});
+
+test('delete: a hostile record name cannot reach the match expression', () => {
+  const sc = buildRemoveDnsRecordScript('example.test', 'DNS_ERROR_NAME_DOES_NOT_EXIST', 'A', '10.0.0.1');
+  const catchPart = sc.slice(sc.indexOf('} catch {'));
+  assert.ok(!catchPart.includes('DNS_ERROR_NAME_DOES_NOT_EXIST\''), 'the record name is interpolated only before the catch block');
 });

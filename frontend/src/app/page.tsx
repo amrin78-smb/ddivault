@@ -1780,7 +1780,7 @@ function SettingsTab({ initialSubTab = 'general' }: { initialSubTab?: SettingsSu
             </div>
             <div style={{ ...CARD, padding: 20 }}>
               <div style={sectionTitle}>Data Retention</div>
-              <SettingField label="Retention Period (days)" value={settings.retention_days || ''} settingKey="retention_days" placeholder="90" helpText="Prunes DHCP events, DHCP scope history and lease history older than this many days. DNS records are kept in step with the live zones instead. 0 keeps everything. IPAM scans, alerts, health, query stats, reports and the audit log are not pruned." short onSave={save} />
+              <SettingField label="Retention Period (days)" value={settings.retention_days || ''} settingKey="retention_days" placeholder="90" helpText="Prunes DHCP events, DHCP scope history and lease history older than this many days (minimum 30 days; 90 for scope history). DNS records are kept in step with the live zones instead. 0 keeps everything. IPAM scans, alerts, health, query stats, reports and the audit log are not pruned." short onSave={save} />
             </div>
           </div>
         )}
