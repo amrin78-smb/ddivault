@@ -545,10 +545,22 @@ async function detectStaleRecords(db, ps, servers, serverAuth) {
       // Fresh snapshot — clear prior stale rows for this zone first. Safe now that a
       // failed read has already been skipped above: reaching here means the zone was
       // read successfully and `records` is its true current state (possibly empty).
+      // Un-stamp BEFORE rewriting. There is no transaction in collector/ (by rule), so
+      // DELETE -> INSERT -> stamp is not atomic: without this, a report landing between the
+      // DELETE and the inserts, or after a failed insert, would see the PREVIOUS (still
+      // fresh) stamp over an empty or half-written snapshot and print a confident number.
+      // Cleared here, the zone reads not-available for the whole rewrite window and stays
+      // so after a partial failure. Deliberate trade-off: a read inside the sub-second
+      // window shows a transient false not-available instead of a persistent false number.
+      // If the clear itself fails nothing has been deleted, so the old stamp still matches
+      // the old snapshot and the zone is simply skipped.
+      try { await db.query(`UPDATE dns_zones SET stale_checked_at = NULL WHERE id = $1`, [z.id]); }
+      catch (e) { log(`[Stale] ${ip}/${z.zone_name} stamp clear failed: ${e.message}`); continue; }
       try { await db.query(`DELETE FROM dns_stale_records WHERE zone_id=$1`, [z.id]); }
       catch (e) { log(`[Stale] ${ip}/${z.zone_name} clear failed: ${e.message}`); continue; }
 
       const now = Date.now();
+      let insertFailed = false;
       for (const rec of records) {
         const iso = parsePsDate(rec.TimeStamp);
         let daysStale = null;
@@ -560,8 +572,19 @@ async function detectStaleRecords(db, ps, servers, serverAuth) {
           `INSERT INTO dns_stale_records (zone_id, hostname, record_type, record_data, last_updated, days_stale, detected_at)
            VALUES ($1,$2,$3,NULL,$4,$5,NOW())`,
           [z.id, rec.HostName || null, rec.RecordType || null, iso, daysStale]
-        ).catch(e => log(`[Stale] ${ip}/${z.zone_name} insert failed: ${e.message}`));
+        ).catch(e => { insertFailed = true; log(`[Stale] ${ip}/${z.zone_name} insert failed: ${e.message}`); });
         total++;
+      }
+
+      // Coverage proof, written ONLY here: the zone was read AND its snapshot was
+      // cleared and fully re-written. A zone read with zero stale records and a zone
+      // never read both have zero dns_stale_records rows, so this stamp is the only
+      // thing that lets the report say "not available" rather than "0 stale". Never on
+      // the failed-read path above, and not after a partial snapshot write. Keyed on
+      // zone_id: one zone name exists as several dns_zones rows, one per server.
+      if (!insertFailed) {
+        await db.query(`UPDATE dns_zones SET stale_checked_at = NOW() WHERE id = $1`, [z.id])
+          .catch(e => log(`[Stale] ${ip}/${z.zone_name} coverage stamp failed: ${e.message}`));
       }
     }
   }

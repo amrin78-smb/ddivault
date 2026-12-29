@@ -247,7 +247,7 @@ async function handleResult(hubAgentId, msg) {
       await writers.writeDnsZones(ddi, server, {
         zones: (data && data.zones) || [],
         recordsByZone: (data && data.recordsByZone) || {},
-      }, ctx);
+      }, { ...ctx, trustRecordCompleteness: false }); // agent payload is unverified: see writers.js
       break;
     case 'dns_records':
       // DNS records are persisted inside a dns_zones frame (recordsByZone). A
@@ -256,7 +256,7 @@ async function handleResult(hubAgentId, msg) {
       if (data && data.zones) {
         await writers.writeDnsZones(ddi, server, {
           zones: data.zones, recordsByZone: data.recordsByZone || {},
-        }, ctx);
+        }, { ...ctx, trustRecordCompleteness: false }); // agent payload is unverified: see writers.js
       } else {
         console.log(`[WS] dns_records frame for server ${server.id} without zones — send DNS under kind='dns_zones' with recordsByZone`);
       }

@@ -10,6 +10,7 @@ import { ReportScheduleModal } from './ReportScheduleModal';
 import { ReportsManagePanel } from './ReportsManagePanel';
 import { ReportsCatalog } from './ReportsCatalog';
 import { rangeToParams, rangeToDurableParams, isCustomRangeInverted } from './reportTypes';
+import { sortReportRows } from '@/lib/reportSort';
 import type { ChartSpec, DrillMeta, RangeValue, SavedRow, ScheduleRow } from './reportTypes';
 
 const CARD: React.CSSProperties = { background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', boxShadow: 'var(--shadow-sm)' };
@@ -427,21 +428,7 @@ export default function ReportsTab() {
   const sortedRows = (() => {
     if (!preview) return [] as Record<string, unknown>[];
     const rows = (preview.rows ?? []).slice();
-    if (sortKey) {
-      const k = sortKey;
-      rows.sort((a, b) => {
-        const as = String(a[k] ?? '').trim();
-        const bs = String(b[k] ?? '').trim();
-        // Only treat as numeric when the WHOLE cell is a number — parseFloat would
-        // accept "192.168.1.5" as 192.168 (mis-sorting IPs/CIDRs/dates by prefix).
-        const an = as !== '' && !isNaN(Number(as)) ? Number(as) : NaN;
-        const bn = bs !== '' && !isNaN(Number(bs)) ? Number(bs) : NaN;
-        let cmp: number;
-        if (Number.isFinite(an) && Number.isFinite(bn)) cmp = an - bn;
-        else cmp = as.localeCompare(bs, undefined, { numeric: true });
-        return sortDir === 'asc' ? cmp : -cmp;
-      });
-    }
+    if (sortKey) return sortReportRows(rows, sortKey, sortDir);
     return rows;
   })();
   const visibleCols = preview ? (preview.columns ?? []).filter(c => !hiddenCols.has(c.key)) : [];

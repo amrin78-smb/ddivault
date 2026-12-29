@@ -33,6 +33,13 @@ const { version } = require('../package.json');
 // entry here with 3-5 bullets describing what changed. There is no CHANGELOG.md —
 // release notes live here and are surfaced by the update-status endpoint.
 const releaseNotes = {
+  '1.44.0': [
+    "The \"Retention Period (days)\" setting now does what it says. Until now nothing read it, so DHCP events, DHCP scope history, lease history and DNS records grew without limit. DDIVault now prunes them automatically in small batches, 90 seconds after start and every 12 hours after that. Floors apply (30 days for DHCP events and lease history, 90 days for scope history), and 0 keeps everything forever. At the default 90 days the first runs remove roughly 2.5 million rows on a large installation.",
+    "DNS records are now kept in step with your live zones rather than aged out, because a quiet zone's live records are legitimately not refreshed. A zone is only trimmed after DDIVault has proved it read the whole zone, and the disk space is reclaimed afterwards. That reclaim holds an exclusive lock on the DNS records table for the duration of the rewrite, during which DNS views can stall; it runs only between 01:00 and 05:00, at most once a week, and only when the table is heavily bloated, and it gives up rather than waiting if the lock is not immediately available. DNS records collected by remote agents are not pruned, because an agent payload cannot be verified as a complete zone read. The DNS Zone report's stale column now uses the real stale-records data and shows not-available where that cannot be proven, instead of a misleading count.",
+    "API change, GET /api/v1/dns/records: the returned total can drop sharply in this release as orphaned rows are removed (about 15 times on the largest installation measured; less where zones are agent-collected, not yet verified, or too stale to prune). The endpoint never returned last_seen, so callers could not tell live records from orphans; anyone using that total as the size of their DNS inventory was already overcounting, but the figure will visibly step down.",
+    "API change, DELETE /api/v1/dns/records/:id: now returns 200 when the record is already gone at the DNS server, where it previously returned 502 DNS_OP_FAILED. Both delete responses (this one and the UI one) gain an additive already_absent field.",
+    "Fixed: no DNS record had ever stored its TTL, so the TTL column was always empty. TTLs are now recorded as records are collected.",
+  ],
   '1.43.0': [
     "Fixed: DNS collection made far fewer logons to your domain controllers. Two collection passes still contacted each DNS zone separately - one every 15 minutes and one every hour - so a site with 339 zones produced hundreds of logons an hour. Both now ask for every zone in a single request.",
     "Zone serial numbers are now read over ordinary DNS on port 53, which needs no account and no remote-management session at all. If port 53 cannot be reached, DDIVault automatically falls back to one batched remote request, so nothing stops working on a network that blocks it.",
@@ -4211,8 +4218,9 @@ app.delete('/api/dns/records', requireWrite, async (req, res) => {
     const serverData = await getServerWithAuth(server_id);
     if (!serverData) return res.status(404).json({ error: 'Server not found' });
 
-    const ok = await psWrite.removeDnsRecord(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
-    if (!ok) return res.status(500).json({ error: 'PowerShell delete failed — check WinRM permissions' });
+    // A record the server no longer has counts as deleted (else its row is undeletable).
+    const del = await psWrite.removeDnsRecordOutcome(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
+    if (!del.ok) return res.status(500).json({ error: 'PowerShell delete failed — check WinRM permissions' });
 
     // Remove from DB
     await db.query(
@@ -4222,7 +4230,7 @@ app.delete('/api/dns/records', requireWrite, async (req, res) => {
     ).catch(() => {});
 
     if (req.audit) req.audit({ action: 'delete', entity_type: 'dns_record', entity_name: `${hostname} ${record_type}`, server_id, old_value: { hostname, record_type, record_data, zone_name }, change_summary: `Deleted ${record_type} record ${hostname}` });
-    res.json({ success: true });
+    res.json({ success: true, already_absent: del.outcome === 'not_found' });
   } catch (err) {
     console.error('[API] dns delete record error:', err.message);
     res.status(500).json({ error: 'Internal server error' });
@@ -4667,8 +4675,13 @@ app.post('/api/dns/stale-records/cleanup', requireWrite, async (req, res) => {
       }
       if (!serverData) { failed++; continue; }
 
-      const ok = await psWrite.removeDnsRecord(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
-      if (!ok) { failed++; continue; }
+      // ⛔ The SAME shared decision as DELETE /api/dns/records and api/v1.js: a record
+      // the DNS server no longer has counts as removed. It matters most HERE — stale
+      // records are precisely the ones Windows scavenging has probably already taken,
+      // so treating not-found as a failure reported "deleted: 0, failed: 40" and left
+      // every dns_stale_records row in place for ever.
+      const del = await psWrite.removeDnsRecordOutcome(serverData.ip, zone_name, hostname, record_type, record_data, serverData.auth);
+      if (!del.ok) { failed++; continue; }
 
       deleted++;
       await db.query(

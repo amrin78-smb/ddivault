@@ -237,10 +237,12 @@ test('shape: TXT record — zone and hostname are escaped, not just the text', a
   assertInert(lastCmd(), ATTACK, MARKER);
 });
 
-test('shape: removeDnsRecord escapes all four arguments (non-A/CNAME branch)', async () => {
-  await ps.removeDnsRecord('10.0.0.1', ATTACK, ATTACK, ATTACK, ATTACK, KERB);
+test('shape: removeDnsRecordOutcome escapes all four arguments (non-A/CNAME branch)', async () => {
+  // The boolean removeDnsRecord() wrapper was removed (it collapsed not_found into
+  // false); the escaping lives in buildRemoveDnsRecordScript, which both forms share.
+  await ps.removeDnsRecordOutcome('10.0.0.1', ATTACK, ATTACK, ATTACK, ATTACK, KERB);
   assertInert(lastCmd(), ATTACK, MARKER);
-  await ps.removeDnsRecord('10.0.0.1', ATTACK, ATTACK, 'A', ATTACK, KERB);
+  await ps.removeDnsRecordOutcome('10.0.0.1', ATTACK, ATTACK, 'A', ATTACK, KERB);
   assertInert(lastCmd(), ATTACK, MARKER);
 });
 

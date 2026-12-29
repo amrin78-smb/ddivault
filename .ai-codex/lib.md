@@ -156,6 +156,10 @@ auth.ts
   (internal, not exported: ssoApps(token) — decodes apps[] claim from an already-hub-verified JWT payload, no signature check by design)
   (no weak-fallback-secret pattern found — `secret: process.env.NEXTAUTH_SECRET` has no `|| 'default'`; NETVAULT_DB_PASS falls back to '' not a guessable literal)
 
+reportSort.ts (1.44.0)
+  isNumericColumn(values) — true only if every non-null value is numeric; one not-available cell must not degrade the column to lexical order
+  sortReportRows(rows, key, dir) — sort report rows by a column, nulls last
+
 hubUrl.ts
   getHubUrl() — client-side hub origin from window.location (falls back to NEXT_PUBLIC_NOCVAULT_HUB_URL env when no window)
 
@@ -266,3 +270,23 @@ The one place that answers "is this server being collected", per capability.
 success, and it never moves the overall verdict. ⛔ **Any applicable failure wins**, so a
 `both` server collecting DHCP perfectly and no DNS is `error`, not `ok`. Tested in
 `tests/serverStatus.test.js` (12 cases, both wrong answers pinned).
+
+## collector/ — data retention (1.44.0)
+
+retention.js
+  retentionTick(db, ctx, opts) — prune dhcp_events/dhcp_scope_history/lease_history by own timestamp + dns_records by per-zone proof stamps, then reclaim; bounded batches, stops on shutdown, never rejects
+    ctx  = { log, warn }
+    opts = { batchSize, maxPerTick, maxZoneFraction, isShuttingDown, reclaim } — EVERY bound lives here; defaults in TICK_DEFAULTS
+    returns { deleted, zonesFailed, stages: [{name, ok, error?}], reclaim }
+    ⛔ a stage that RESOLVES is not necessarily ok: a non-zero `zonesFailed` on a stage result makes that stage report `ok:false`
+  reclaim(db, ctx, opts) — guarded `VACUUM FULL dns_records`. Gates (quiet window, min interval, in-flight, ownership, bloat) each return `{ran:false, reason}` and LOG it. Bounds the wait with lock_timeout AND the hold with statement_timeout, both RESET after
+    ⛔ records the ATTEMPT, not the success: `state.lastRunAt` + the `retention_reclaim_last_run` key are written BEFORE the first lock-taking statement, so a timed-out rewrite cannot retry on the next hourly tick. The ownership/statistics/bloat gates return earlier and so never consume an attempt
+  RECLAIM_DEFAULTS — quiet window / min interval / bloat / fillfactor / both timeouts. NOT settings, and no Settings surface is planned
+  POLICIES, dnsEligibilityClauses, dnsPruneSql, pruneByAge
+  pruneDnsRecords(db, graceDays, opts) — isolated per zone; returns { deleted, zonesSkipped, zonesFailed }
+settings.js
+  getSettingInt(db, key, default) — app_settings int; absent/malformed -> default
+  applyFloor(value, floor) — 0 = keep forever, else max(value, floor); a NEGATIVE value also means keep forever and warns ONCE per process
+dnsRecordDelete.js
+  interpretDeleteResult(...) — classify a WinRM delete: ok / already absent (success, `already_absent:true`) / failure; shared by DELETE /api/dns/records, POST /api/dns/stale-records/cleanup and /api/v1/dns/records/:id
+  ⛔ powershellRunner exports only `removeDnsRecordOutcome`. The boolean `removeDnsRecord` wrapper was REMOVED: it collapsed `not_found` into false, and a caller that missed the change counted an already-scavenged record as a failure

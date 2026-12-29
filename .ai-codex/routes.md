@@ -69,7 +69,7 @@ GET /api/dns/records auth+site-filter db — paginated/filterable DNS records (s
 GET /api/dns/record-type-breakdown auth+site-filter db — record count grouped by type (for donut chart)
 GET /api/dns/servers auth+site-filter db — DNS-capable servers from ddi_servers
 POST /api/dns/records write db+external — add A/AAAA/CNAME/PTR/MX/TXT/SRV record via WinRM, upsert dns_records
-DELETE /api/dns/records write db+external — remove a DNS record via WinRM + delete dns_records row
+DELETE /api/dns/records write db+external — remove a DNS record via WinRM + delete dns_records row; response gains additive `already_absent`
 POST /api/dns/zones write db+external — create zone (Primary/Secondary/Forwarder) via WinRM, insert dns_zones
 DELETE /api/dns/zones/:id write db+external — remove zone via WinRM + delete dns_zones row
 GET /api/dns/stats/:serverId auth+site-filter db+external — live DNS server stats via WinRM (psWrite.getDnsServerStats)
@@ -265,7 +265,7 @@ POST /api/v1/dns/zones apikey(write) db+external — create zone via WinRM
 DELETE /api/v1/dns/zones/:id apikey(write) db+external — delete zone via WinRM
 GET /api/v1/dns/records apikey(read) db — paginated DNS records, filterable by zone_id/type
 POST /api/v1/dns/records apikey(write) db+external — add A/CNAME/TXT record via WinRM (subset of server.js's record-type support)
-DELETE /api/v1/dns/records/:id apikey(write) db+external — remove a record via WinRM
+DELETE /api/v1/dns/records/:id apikey(write) db+external — remove a record via WinRM; 200 + `already_absent:true` if already gone at the server (was 502 DNS_OP_FAILED)
 GET /api/v1/scopes apikey(read) db — list DHCP scopes
 GET /api/v1/leases apikey(read) db — paginated leases, filterable by ip/mac
 POST /api/v1/dhcp/reservations apikey(write) db+external — create reservation via WinRM

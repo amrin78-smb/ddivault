@@ -166,14 +166,15 @@ test('a wholly failed chunk marks every zone in it unreadable, never empty', asy
 // B. recordsByZoneFromBatch — omission is the contract
 // ════════════════════════════════════════════════════════════════════════════
 
-test('a zone that was READ and is EMPTY is omitted, and is not counted unread', () => {
+test('batch: a zone read successfully with zero records is PRESENT in the map', () => {
   const { recordsByZone, unread } = writers.recordsByZoneFromBatch(
     { 'a.test': { ok: true, Records: [] } }, ['a.test']);
-  assert.deepStrictEqual(recordsByZone, {});
+  assert.ok('a.test' in recordsByZone, 'read-and-empty must be distinguishable from unread');
+  assert.deepStrictEqual(recordsByZone['a.test'], []);
   assert.strictEqual(unread, 0, 'empty is not the same as unreadable');
 });
 
-test('a zone that could NOT be read is omitted and counted — its stored records survive', () => {
+test('batch: a zone that could not be read is still ABSENT from the map (omitted, counted) — its stored records survive', () => {
   const { recordsByZone, unread } = writers.recordsByZoneFromBatch(
     { 'big.test': { ok: false, error: 'batch read failed' } }, ['big.test']);
   assert.ok(!('big.test' in recordsByZone),
@@ -296,4 +297,185 @@ test('a protocol-platform server is left entirely alone', async () => {
     { soa: { querySoa: () => { asked++; return Promise.resolve({ serial: 1 }); } } });
   assert.strictEqual(asked, 0);
   assert.strictEqual(p.n.soaBatch, 0);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// D. writeDnsZones — the proof stamp (records_collected_at) and stored counts
+// ════════════════════════════════════════════════════════════════════════════
+
+const PZONE = { ZoneName: 'p.test', ZoneType: 'Primary', IsReverseLookupZone: false, IsDsIntegrated: false, IsAutoCreated: false };
+const WSERVER = { id: 7, ip_address: IP };
+const QUIET = { log() {}, warn() {} };
+
+// failOn: indexes (0-based among record upserts) that reject. rowCountFor: override.
+function writerDb({ failOn = [], rowCount = 1, prior = 0 } = {}) {
+  const q = [];
+  let n = 0;
+  return {
+    q,
+    query(sql, params) {
+      q.push({ sql, params });
+      // `prior` is the zone's record_count BEFORE this collection: the upsert does not
+      // touch that column, so RETURNING gives the pre-existing value (0 for a new zone).
+      if (sql.includes('INSERT INTO dns_zones')) return Promise.resolve({ rows: [{ id: 42, record_count: prior }] });
+      if (sql.includes('INSERT INTO dns_records')) {
+        const i = n++;
+        if (failOn.includes(i)) return Promise.reject(new Error('boom'));
+        return Promise.resolve({ rowCount, rows: [] });
+      }
+      return Promise.resolve({ rows: [{}], rowCount: 1 });
+    },
+    zoneUpdate() { return q.filter(x => /UPDATE dns_zones SET record_count/.test(x.sql)); },
+    upserts() { return q.filter(x => x.sql.includes('INSERT INTO dns_records')); },
+  };
+}
+const rec = (h) => ({ HostName: h, RecordType: 'A', TimeToLive: 300, RecordData: '10.0.0.1' });
+
+test('writer: a verified-empty zone stamps records_collected_at', async () => {
+  const db = writerDb();
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [] } }, QUIET);
+  const u = db.zoneUpdate();
+  assert.strictEqual(u.length, 1, 'a read-and-empty zone must still be written');
+  assert.match(u[0].sql, /records_collected_at\s*=\s*NOW\(\)/);
+  assert.strictEqual(u[0].params[0], 0);
+  assert.strictEqual(db.upserts().length, 0);
+});
+
+test('writer: an unread zone (absent from the map) is NOT stamped', async () => {
+  const db = writerDb();
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: {} }, QUIET);
+  assert.strictEqual(db.zoneUpdate().length, 0);
+});
+
+test('writer: a zone with a failed row write does NOT stamp records_collected_at', async () => {
+  const db = writerDb({ failOn: [1] });
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b'), rec('c')] } }, QUIET);
+  const u = db.zoneUpdate();
+  assert.strictEqual(u.length, 1);
+  assert.ok(!/records_collected_at/.test(u[0].sql), 'incomplete write must not claim completeness');
+  assert.strictEqual(u[0].params[0], 2, 'record_count still reports what was stored');
+});
+
+test('writer: record_count is the number STORED, not the array length', async () => {
+  const db = writerDb({ rowCount: 0 });
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  const u = db.zoneUpdate();
+  assert.strictEqual(u[0].params[0], 0);
+  const ok = writerDb({ rowCount: 1 });
+  await writers.writeDnsZones(ok, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.strictEqual(ok.zoneUpdate()[0].params[0], 2, 'ON CONFLICT DO UPDATE rowCount 1 = touched, insert or update');
+  assert.match(ok.zoneUpdate()[0].sql, /records_collected_at/);
+});
+
+test('writer: a record carrying a TTL stores it instead of NULL', async () => {
+  const db = writerDb();
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a')] } }, QUIET);
+  assert.strictEqual(db.upserts()[0].params[4], 300);
+});
+
+test('TTL: the batched Windows emitter and the writer use the same field name', async () => {
+  reset();
+  await ps.getDnsRecordsBatch(IP, KERB, zones(1));
+  assert.ok(/TimeToLive=\[int\]/.test(cmdOf(calls[0])), 'emitter must name the field TimeToLive');
+  assert.ok(!/[ {;]TTL=\[int\]/.test(cmdOf(calls[0])), 'emitter must not emit TTL=');
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// E. Ruling 11 — the agent ingest path must NOT stamp records_collected_at
+// ════════════════════════════════════════════════════════════════════════════
+
+const fs = require('node:fs');
+const path = require('node:path');
+const src = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+
+test('writer: ctx.trustRecordCompleteness === false suppresses the stamp but still writes record_count', async () => {
+  const db = writerDb();
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } },
+    { log() {}, warn() {}, trustRecordCompleteness: false });
+  const u = db.zoneUpdate();
+  assert.strictEqual(u.length, 1);
+  assert.ok(!/records_collected_at/.test(u[0].sql), 'agent-supplied records are not proof of completeness');
+  assert.strictEqual(u[0].params[0], 2, 'record_count is still the descriptive stored value');
+  assert.strictEqual(db.upserts().length, 2, 'rows are still stored');
+});
+
+test('writer: the DEFAULT (no flag, or undefined ctx) stamps — a forgotten call site gets the safe-for-correctness behaviour', async () => {
+  for (const ctx of [undefined, { log() {}, warn() {} }, { trustRecordCompleteness: true, log() {}, warn() {} }]) {
+    const db = writerDb();
+    await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a')] } }, ctx);
+    assert.match(db.zoneUpdate()[0].sql, /records_collected_at/);
+  }
+});
+
+test('call sites: central Windows path (collector.js) and protocol path (dns/sync.js) never opt out', () => {
+  for (const f of ['collector/collector.js', 'collector/dns/sync.js']) {
+    const t = src(f);
+    assert.ok(/writeDnsZones\(/.test(t), `${f} must still call writeDnsZones`);
+    assert.ok(!/trustRecordCompleteness/.test(t), `${f} must not mention the opt-out, so it stamps`);
+  }
+});
+
+test('call sites: BOTH agent ingest calls in ws-server.js opt out of the stamp', () => {
+  const t = src('api/ws-server.js');
+  const calls = t.match(/writers\.writeDnsZones\([\s\S]*?\n\s*\}, [^)]*\)/g) || [];
+  assert.strictEqual(calls.length, 2, 'expected exactly the two agent writeDnsZones calls');
+  for (const c of calls) assert.match(c, /trustRecordCompleteness:\s*false/, `call lacks opt-out: ${c}`);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// F. The partial-read belt — the one live-deletion path the cap cannot catch
+// ════════════════════════════════════════════════════════════════════════════
+//
+// getDnsRecordsBatch emits Ok=$true with whatever Get-DnsServerResourceRecord
+// returned, and indexZoneBatch trusts r.Ok. A Windows DNS server that returned a
+// SUBSET of a zone without a terminating error would be written as a complete
+// enumeration and stamped. Eight consecutive days of that and the missing 40% ages
+// past the 7-day grace and is deleted as orphaned.
+//
+// ⛔ The per-zone cap CANNOT catch it: measured on production the highest real orphan
+// fraction is 0.889 against a 0.98 cap, and a 40% partial read moves a big zone to
+// roughly 0.93 — still under. The belt therefore lives at the STAMP, not the delete.
+
+test('belt: a collapse to under half the previous count withholds the stamp and says so', async () => {
+  const db = writerDb({ prior: 1000 });
+  const warns = [];
+  await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } },
+    { log() {}, warn: (m) => warns.push(m) });
+  const u = db.zoneUpdate();
+  assert.strictEqual(u.length, 1);
+  assert.ok(!/records_collected_at/.test(u[0].sql), 'a suspected partial read must not be stamped as complete');
+  assert.strictEqual(u[0].params[0], 2, 'record_count still reports what was actually stored');
+  assert.ok(warns.some(w => /p\.test/.test(w) && /1000/.test(w)), `the drop must be logged: ${JSON.stringify(warns)}`);
+});
+
+test('belt: a legitimate large deletion self-recovers on the next cycle', async () => {
+  // record_count is written even when the stamp is withheld, so the lower count
+  // becomes the new baseline and the following collection stamps normally.
+  const first = writerDb({ prior: 1000 });
+  await writers.writeDnsZones(first, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.ok(!/records_collected_at/.test(first.zoneUpdate()[0].sql), 'cycle 1 withholds');
+  assert.strictEqual(first.zoneUpdate()[0].params[0], 2, 'cycle 1 still lowers the baseline to 2');
+
+  const second = writerDb({ prior: 2 });   // what cycle 1 wrote
+  await writers.writeDnsZones(second, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.match(second.zoneUpdate()[0].sql, /records_collected_at/, 'cycle 2 stamps against the new baseline');
+});
+
+test('belt: a zone with no prior count is never blocked', async () => {
+  for (const prior of [0, null, undefined]) {
+    const db = writerDb({ prior });
+    await writers.writeDnsZones(db, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a')] } }, QUIET);
+    assert.match(db.zoneUpdate()[0].sql, /records_collected_at/, `prior=${prior}: a first-ever collection must stamp`);
+  }
+});
+
+test('belt: a verified-empty zone still stamps, and a mild drop is not a partial read', async () => {
+  const empty = writerDb({ prior: 0 });
+  await writers.writeDnsZones(empty, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [] } }, QUIET);
+  assert.match(empty.zoneUpdate()[0].sql, /records_collected_at/, 'read-and-empty is proof, not a drop');
+
+  // 2 of 3 is a 33% drop — ordinary churn, well inside the coarse threshold.
+  const mild = writerDb({ prior: 3 });
+  await writers.writeDnsZones(mild, WSERVER, { zones: [PZONE], recordsByZone: { 'p.test': [rec('a'), rec('b')] } }, QUIET);
+  assert.match(mild.zoneUpdate()[0].sql, /records_collected_at/, 'a mild drop must not withhold the stamp');
 });

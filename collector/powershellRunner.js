@@ -15,6 +15,7 @@
  */
 
 const { execFile } = require('child_process');
+const { interpretDeleteResult, DELETE_OK_MARKER, NOT_FOUND_MARKER, NOT_FOUND_PATTERN } = require('./dnsRecordDelete');
 
 // ════════════════════════════════════════════════════════════════════════════
 // PowerShell argument escaping — SECURITY CRITICAL, do not bypass
@@ -469,7 +470,7 @@ async function getDnsZones(serverIp, auth) {
 
 async function getDnsRecords(serverIp, zoneName, auth) {
   // Single line — file convention, kept deliberately.
-  const script = `Get-DnsServerResourceRecord -ZoneName '${psq(zoneName)}' | ForEach-Object { $r = $_; $data = ''; try { if ($r.RecordData.IPv4Address) { $data = $r.RecordData.IPv4Address.IPAddressToString } elseif ($r.RecordData.IPv6Address) { $data = $r.RecordData.IPv6Address.IPAddressToString } elseif ($r.RecordData.HostNameAlias) { $data = $r.RecordData.HostNameAlias } elseif ($r.RecordData.MailExchange) { $data = $r.RecordData.MailExchange + ' ' + $r.RecordData.Preference } elseif ($r.RecordData.NameServer) { $data = $r.RecordData.NameServer } elseif ($r.RecordData.DescriptiveText) { $data = $r.RecordData.DescriptiveText } else { $data = '' } } catch {}; [PSCustomObject]@{ HostName=$r.HostName; RecordType=$r.RecordType; TTL=[int]$r.TimeToLive.TotalSeconds; RecordData=$data } } | ConvertTo-Json -Depth 5 -Compress`;
+  const script = `Get-DnsServerResourceRecord -ZoneName '${psq(zoneName)}' | ForEach-Object { $r = $_; $data = ''; try { if ($r.RecordData.IPv4Address) { $data = $r.RecordData.IPv4Address.IPAddressToString } elseif ($r.RecordData.IPv6Address) { $data = $r.RecordData.IPv6Address.IPAddressToString } elseif ($r.RecordData.HostNameAlias) { $data = $r.RecordData.HostNameAlias } elseif ($r.RecordData.MailExchange) { $data = $r.RecordData.MailExchange + ' ' + $r.RecordData.Preference } elseif ($r.RecordData.NameServer) { $data = $r.RecordData.NameServer } elseif ($r.RecordData.DescriptiveText) { $data = $r.RecordData.DescriptiveText } else { $data = '' } } catch {}; [PSCustomObject]@{ HostName=$r.HostName; RecordType=$r.RecordType; TimeToLive=[int]$r.TimeToLive.TotalSeconds; RecordData=$data } } | ConvertTo-Json -Depth 5 -Compress`;
   const r = await runPS(serverIp, script, auth, false, DNS_PS_TIMEOUT);
   if (!r) return [];
   return Array.isArray(r) ? r : [r];
@@ -663,7 +664,7 @@ async function getDnsStaleRecordsBatch(serverIp, auth, zoneNames, staleDays) {
 // > record object > scalar, the same nesting getDnsStaleRecordsBatch has.
 async function getDnsRecordsBatch(serverIp, auth, zoneNames) {
   return await runZoneBatches(serverIp, auth, zoneNames, (chunk) =>
-    `$zones = ${zoneArrayLiteral(chunk)}; $out = @(); foreach ($z in $zones) { try { $recs = @(Get-DnsServerResourceRecord -ZoneName $z -ErrorAction Stop | ForEach-Object { $r = $_; $data = ''; try { if ($r.RecordData.IPv4Address) { $data = $r.RecordData.IPv4Address.IPAddressToString } elseif ($r.RecordData.IPv6Address) { $data = $r.RecordData.IPv6Address.IPAddressToString } elseif ($r.RecordData.HostNameAlias) { $data = $r.RecordData.HostNameAlias } elseif ($r.RecordData.MailExchange) { $data = $r.RecordData.MailExchange + ' ' + $r.RecordData.Preference } elseif ($r.RecordData.NameServer) { $data = $r.RecordData.NameServer } elseif ($r.RecordData.DescriptiveText) { $data = $r.RecordData.DescriptiveText } else { $data = '' } } catch {}; [PSCustomObject]@{ HostName=$r.HostName; RecordType=$r.RecordType; TTL=[int]$r.TimeToLive.TotalSeconds; RecordData=$data } }); $out += [PSCustomObject]@{ Zone=$z; Ok=$true; Records=$recs } } catch { $out += [PSCustomObject]@{ Zone=$z; Ok=$false; Error=$_.Exception.Message } } }; ConvertTo-Json -InputObject $out -Depth 5 -Compress`,
+    `$zones = ${zoneArrayLiteral(chunk)}; $out = @(); foreach ($z in $zones) { try { $recs = @(Get-DnsServerResourceRecord -ZoneName $z -ErrorAction Stop | ForEach-Object { $r = $_; $data = ''; try { if ($r.RecordData.IPv4Address) { $data = $r.RecordData.IPv4Address.IPAddressToString } elseif ($r.RecordData.IPv6Address) { $data = $r.RecordData.IPv6Address.IPAddressToString } elseif ($r.RecordData.HostNameAlias) { $data = $r.RecordData.HostNameAlias } elseif ($r.RecordData.MailExchange) { $data = $r.RecordData.MailExchange + ' ' + $r.RecordData.Preference } elseif ($r.RecordData.NameServer) { $data = $r.RecordData.NameServer } elseif ($r.RecordData.DescriptiveText) { $data = $r.RecordData.DescriptiveText } else { $data = '' } } catch {}; [PSCustomObject]@{ HostName=$r.HostName; RecordType=$r.RecordType; TimeToLive=[int]$r.TimeToLive.TotalSeconds; RecordData=$data } }); $out += [PSCustomObject]@{ Zone=$z; Ok=$true; Records=$recs } } catch { $out += [PSCustomObject]@{ Zone=$z; Ok=$false; Error=$_.Exception.Message } } }; ConvertTo-Json -InputObject $out -Depth 5 -Compress`,
     DNS_RECORD_BATCH);
 }
 
@@ -729,19 +730,36 @@ async function addDnsTxtRecord(serverIp, zoneName, hostname, text, ttl, auth) {
   return !!(await runPS(serverIp, script, auth, true) || '').includes('ok');
 }
 
-async function removeDnsRecord(serverIp, zoneName, hostname, recordType, recordData, auth) {
+function buildRemoveDnsRecordScript(zoneName, hostname, recordType, recordData) {
   const z = psq(zoneName);
   const h = psq(hostname);
-  let script;
+  let body;
   if (recordType === 'A') {
-    script = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType A -RecordData '${psq(recordData)}' -Force -ErrorAction Stop; Write-Output 'ok'`;
+    body = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType A -RecordData '${psq(recordData)}' -Force -ErrorAction Stop`;
   } else if (recordType === 'CNAME') {
-    script = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType CName -Force -ErrorAction Stop; Write-Output 'ok'`;
+    body = `Remove-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType CName -Force -ErrorAction Stop`;
   } else {
-    script = `Get-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType '${psq(recordType)}' -ErrorAction Stop | Remove-DnsServerResourceRecord -ZoneName '${z}' -Force; Write-Output 'ok'`;
+    body = `Get-DnsServerResourceRecord -ZoneName '${z}' -Name '${h}' -RRType '${psq(recordType)}' -ErrorAction Stop | Remove-DnsServerResourceRecord -ZoneName '${z}' -Force`;
   }
-  return !!(await runPS(serverIp, script, auth, true) || '').includes('ok');
+  // A record the server no longer has throws under -ErrorAction Stop; report that
+  // distinctly (the caller treats it as success) and rethrow everything else.
+  // ⛔ Match on Exception.Message + FullyQualifiedErrorId, NEVER `$_ | Out-String`: that
+  // renders the ErrorRecord with an "At line:1 ..." echo of THIS script, into which the
+  // zone and record names are interpolated, so a record NAMED like the error code would
+  // turn an unrelated failure (access denied) into "not found" and delete a live row.
+  return `try { ${body}; Write-Output '${DELETE_OK_MARKER}' } catch { if (($_.Exception.Message + ' ' + $_.FullyQualifiedErrorId) -match '${NOT_FOUND_PATTERN}') { Write-Output '${NOT_FOUND_MARKER}' } else { throw } }`;
 }
+
+async function removeDnsRecordOutcome(serverIp, zoneName, hostname, recordType, recordData, auth) {
+  const script = buildRemoveDnsRecordScript(zoneName, hostname, recordType, recordData);
+  return interpretDeleteResult(await runPS(serverIp, script, auth, true));
+}
+
+// ⛔ There is deliberately NO boolean removeDnsRecord() wrapper. It existed, it
+// collapsed `not_found` into false, and the one call site that still used it (the
+// stale-records cleanup route) was missed when the outcome form was introduced —
+// exactly the class of bug the wrapper invites. Callers read the {outcome, ok,
+// removeRow} triple from collector/dnsRecordDelete.js and decide for themselves.
 
 async function addDnsZone(serverIp, zoneName, zoneType, replicationScope, auth) {
   const scope = replicationScope || 'Domain';
@@ -933,7 +951,8 @@ module.exports = {
   addDnsPtrRecord,
   addDnsMxRecord,
   addDnsTxtRecord,
-  removeDnsRecord,
+  removeDnsRecordOutcome,
+  buildRemoveDnsRecordScript,
   addDnsZone,
   addDnsForwarderZone,
   removeDnsZone,
